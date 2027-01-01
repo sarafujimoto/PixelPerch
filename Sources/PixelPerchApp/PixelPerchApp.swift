@@ -197,6 +197,8 @@ final class NotchPerchController {
     private var lastVisualState: NotchVisualState = .collapsed
     private var lastSessionCount: Int = 0
     private var lastHasOverflow: Bool = false
+    private var lastHasAgentTeamRow: Bool = false
+    private var lastHasWorktreeConfirmStrip: Bool = false
     private var cachedMetrics: NotchDisplayMetrics = NotchPerchController.currentDisplayMetrics()
     private var isPointerInProximity: Bool = false
     private var suppressHoverUntilExit: Bool = false
@@ -286,19 +288,29 @@ final class NotchPerchController {
         model: ShelfViewModel,
         visualState: NotchVisualState,
         sessionCount: Int,
-        hasOverflow: Bool
+        hasOverflow: Bool,
+        hasAgentTeamRow: Bool = false,
+        hasWorktreeConfirmStrip: Bool = false
     ) {
         isVisible = visible
         lastVisualState = visualState
         lastSessionCount = sessionCount
         lastHasOverflow = hasOverflow
+        lastHasAgentTeamRow = hasAgentTeamRow
+        lastHasWorktreeConfirmStrip = hasWorktreeConfirmStrip
 
         if visible {
             let metrics = Self.currentDisplayMetrics()
             cachedMetrics = metrics
             onMetricsChanged?(metrics)
             let frame = Self.nsRect(
-                from: metrics.frame(for: visualState, sessionCount: sessionCount, hasOverflow: hasOverflow)
+                from: metrics.frame(
+                    for: visualState,
+                    sessionCount: sessionCount,
+                    hasOverflow: hasOverflow,
+                    hasAgentTeamRow: hasAgentTeamRow,
+                    hasWorktreeConfirmStrip: hasWorktreeConfirmStrip
+                )
             )
             if panel == nil {
                 let created = NotchPerchPanel(contentRect: frame, hideInFullScreen: hideInFullScreen)
@@ -328,18 +340,28 @@ final class NotchPerchController {
     func updateLayout(
         visualState: NotchVisualState,
         sessionCount: Int,
-        hasOverflow: Bool
+        hasOverflow: Bool,
+        hasAgentTeamRow: Bool = false,
+        hasWorktreeConfirmStrip: Bool = false
     ) {
         lastVisualState = visualState
         lastSessionCount = sessionCount
         lastHasOverflow = hasOverflow
+        lastHasAgentTeamRow = hasAgentTeamRow
+        lastHasWorktreeConfirmStrip = hasWorktreeConfirmStrip
         guard isVisible, panel != nil else { return }
 
         let metrics = Self.currentDisplayMetrics()
         cachedMetrics = metrics
         onMetricsChanged?(metrics)
         let targetFrame = Self.nsRect(
-            from: metrics.frame(for: visualState, sessionCount: sessionCount, hasOverflow: hasOverflow)
+            from: metrics.frame(
+                for: visualState,
+                sessionCount: sessionCount,
+                hasOverflow: hasOverflow,
+                hasAgentTeamRow: hasAgentTeamRow,
+                hasWorktreeConfirmStrip: hasWorktreeConfirmStrip
+            )
         )
         applyFrame(targetFrame)
     }
@@ -356,7 +378,13 @@ final class NotchPerchController {
             onHoverStateChanged?(false)
         }
         let targetFrame = Self.nsRect(
-            from: metrics.frame(for: lastVisualState, sessionCount: lastSessionCount, hasOverflow: lastHasOverflow)
+            from: metrics.frame(
+                for: lastVisualState,
+                sessionCount: lastSessionCount,
+                hasOverflow: lastHasOverflow,
+                hasAgentTeamRow: lastHasAgentTeamRow,
+                hasWorktreeConfirmStrip: lastHasWorktreeConfirmStrip
+            )
         )
         applyFrame(targetFrame)
         panel.orderFrontRegardless()
@@ -406,7 +434,11 @@ final class NotchPerchController {
         let py = Double(point.y)
         if lastVisualState == .expanded {
             return cachedMetrics
-                .expandedHoverRetentionZone(hasOverflow: lastHasOverflow)
+                .expandedHoverRetentionZone(
+                    hasOverflow: lastHasOverflow,
+                    hasAgentTeamRow: lastHasAgentTeamRow,
+                    hasWorktreeConfirmStrip: lastHasWorktreeConfirmStrip
+                )
                 .contains(x: px, y: py)
         }
         return cachedMetrics
@@ -527,7 +559,7 @@ private enum PixelSpriteImageCache {
         return image
     }
 
-    private static func makeCGImage(from grid: ClassicCrewSprites.PixelGrid) -> CGImage? {
+    private static func makeCGImage(from grid: ClassicCrewSprites.SpriteGrid) -> CGImage? {
         let width = grid.width
         let height = grid.height
         guard width > 0, height > 0 else { return nil }
@@ -790,6 +822,8 @@ final class ShelfViewModel: ObservableObject {
     private static let notificationsDefaultsKey = "PixelPerch.notifyOnEscalations"
     private static let hideInFullScreenDefaultsKey = "PixelPerch.hideInFullScreen"
     private static let firstRunWelcomeDefaultsKey = "PixelPerch.hasShownFirstRunWelcome"
+    private static let autoSettleDefaultsKey = "PixelPerch.autoSettleAfterSeconds"
+    private static let usageReadoutDefaultsKey = "PixelPerch.usageReadoutEnabled"
 
     @Published var snapshot: ShelfSnapshot = ShelfSnapshot(
         generatedAt: Date(),
@@ -805,6 +839,26 @@ final class ShelfViewModel: ObservableObject {
     @Published var connectionReports: [AgentConnectionReport] = []
     @Published var changedFilesByDirectory: [String: String] = [:]
     @Published var todayInsights: WorkflowInsightsReport = WorkflowInsightsAnalyzer.analyze(events: [])
+    @Published var worktreeInspectionByRoot: [String: WorktreeInspection] = [:]
+    @Published var pendingPromoteSessionId: String? {
+        didSet {
+            syncNotchVisualState()
+        }
+    }
+    @Published var isWorktreeBusy: Bool = false
+    @Published var isPromotingWorktree: Bool = false
+    @Published var usageReadoutEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(usageReadoutEnabled, forKey: Self.usageReadoutDefaultsKey)
+            if usageReadoutEnabled {
+                refreshUsageQuotaOffMainActor()
+            } else {
+                usageQuotaReport = UsageQuotaAnalyzer.disabledReport()
+            }
+        }
+    }
+    @Published var selectedUsageWindow: UsageWindow = .hours24
+    @Published var usageQuotaReport: UsageQuotaReport = UsageQuotaAnalyzer.disabledReport()
     @Published var lastStatusBanner: String?
     @Published var showGrassPlatform: Bool = true
     @Published var previewDemoCrew: Bool = false {
@@ -815,7 +869,14 @@ final class ShelfViewModel: ObservableObject {
             syncNotchVisualState()
         }
     }
-    @Published var showingNotchSetup: Bool = false
+    @Published var showingNotchSetup: Bool = false {
+        didSet {
+            if showingNotchSetup && pendingPromoteSessionId != nil {
+                pendingPromoteSessionId = nil
+            }
+            syncNotchVisualState()
+        }
+    }
     @Published var hasShownFirstRunWelcome: Bool {
         didSet {
             UserDefaults.standard.set(hasShownFirstRunWelcome, forKey: Self.firstRunWelcomeDefaultsKey)
@@ -851,8 +912,15 @@ final class ShelfViewModel: ObservableObject {
     @Published var hotkeyRegistered: Bool = false
     @Published var jumpBackHotkeyRegistered: Bool = false
     @Published var activeArtPack: LoadedArtPack = ArtPackLoader.builtInPack
+    /// Read-only per-repo agent-team status (ADR-004); empty when no live session sits in a board repo.
+    @Published var agentTeamBadges: [AgentTeamBadge] = []
+    /// Distinct board roots beyond the notch cap, shown as `+N`.
+    @Published var agentTeamDroppedRootCount: Int = 0
+    @Published var showCollapsedSessions: Bool = false
+    @Published var quickJumpQuery: String = ""
+    @Published private(set) var slotIndex = StableSlotIndex()
 
-    private let store = SessionStore()
+    private let store: SessionStore
     private let discovery = SessionDiscovery()
     private let journal = LocalEventJournal()
     private let configManager = HookConfigManager()
@@ -869,6 +937,10 @@ final class ShelfViewModel: ObservableObject {
     private var pollTask: Task<Void, Never>?
     private var pollCounter: Int = 0
     private var notifiedEscalationKeys: Set<String> = []
+    private let boardAggregator = BoardStatusAggregator()
+    private let worktreeManager: any GitWorktreeManaging = SystemWorktreeManager()
+    private var agentTeamAlerts = AgentTeamAlertTracker()
+    private var boardRefreshInFlight = false
     nonisolated(unsafe) private var launchObserver: NSObjectProtocol?
     nonisolated(unsafe) private var workspaceActivateObserver: NSObjectProtocol?
 
@@ -884,6 +956,14 @@ final class ShelfViewModel: ObservableObject {
         !hasShownFirstRunWelcome && !previewDemoCrew && snapshot.sessions.isEmpty && !hasAnyConnectedAgent
     }
 
+    var showsAgentTeamRow: Bool {
+        !agentTeamBadges.isEmpty && !showingNotchSetup
+    }
+
+    var showsWorktreeConfirmStrip: Bool {
+        pendingPromoteSessionId != nil && !showingNotchSetup
+    }
+
     var displayedSnapshot: ShelfSnapshot {
         if previewDemoCrew {
             return Self.makeDemoSnapshot()
@@ -892,6 +972,23 @@ final class ShelfViewModel: ObservableObject {
     }
 
     init() {
+        let env = ProcessInfo.processInfo.environment
+        let configuredAutoSettle: TimeInterval
+        if let raw = env["PIXEL_PERCH_AUTO_SETTLE_SECONDS"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty,
+           let parsed = Double(raw),
+           parsed.isFinite,
+           parsed >= 0 {
+            configuredAutoSettle = parsed
+        } else if let saved = UserDefaults.standard.object(forKey: Self.autoSettleDefaultsKey) as? Double,
+                  saved.isFinite,
+                  saved >= 0 {
+            configuredAutoSettle = saved
+        } else {
+            configuredAutoSettle = SessionLifecycleState.defaultAutoSettleAfterSeconds
+        }
+        self.store = SessionStore(autoSettleAfterSeconds: configuredAutoSettle)
+
         let initialMetrics = NotchPerchController.currentDisplayMetrics()
         self.notchMetrics = initialMetrics
 
@@ -910,6 +1007,8 @@ final class ShelfViewModel: ObservableObject {
         self.hasShownFirstRunWelcome = UserDefaults.standard.bool(forKey: Self.firstRunWelcomeDefaultsKey)
         let savedNotify = UserDefaults.standard.object(forKey: Self.notificationsDefaultsKey) as? Bool
         self.notifyOnEscalations = savedNotify ?? false
+        let savedUsageReadout = UserDefaults.standard.object(forKey: Self.usageReadoutDefaultsKey) as? Bool
+        self.usageReadoutEnabled = savedUsageReadout ?? false
         self.launchAtLogin = (SMAppService.mainApp.status == .enabled)
 
         var ignoredBundleIDs: Set<String> = [JumpBackTracker.pixelPerchBundleIdentifier]
@@ -931,6 +1030,7 @@ final class ShelfViewModel: ObservableObject {
                 self.isNotchHovered = hovering
                 if !hovering && !self.isNotchPinnedOpen {
                     self.showingNotchSetup = false
+                    self.pendingPromoteSessionId = nil
                 }
                 self.syncNotchVisualState()
             }
@@ -1025,6 +1125,7 @@ final class ShelfViewModel: ObservableObject {
         isNotchHovered = false
         isNotchPinnedOpen = false
         showingNotchSetup = false
+        pendingPromoteSessionId = nil
         syncNotchVisualState()
     }
 
@@ -1036,12 +1137,15 @@ final class ShelfViewModel: ObservableObject {
             notchController.setHideInFullScreen(hideInFullScreen)
             let state = computeNotchVisualState()
             notchVisualState = state
+            let activeCount = nonCollapsedSessionCount(in: activeSnap)
             notchController.setVisible(
                 true,
                 model: self,
                 visualState: state,
-                sessionCount: activeSnap.sessions.count,
-                hasOverflow: activeSnap.sessions.count > 4
+                sessionCount: activeCount,
+                hasOverflow: activeCount > 4,
+                hasAgentTeamRow: showsAgentTeamRow,
+                hasWorktreeConfirmStrip: showsWorktreeConfirmStrip
             )
         case .cornerIsland:
             isNotchHovered = false
@@ -1062,6 +1166,7 @@ final class ShelfViewModel: ObservableObject {
         isNotchPinnedOpen.toggle()
         if !isNotchPinnedOpen {
             showingNotchSetup = false
+            pendingPromoteSessionId = nil
         }
         syncNotchVisualState()
     }
@@ -1075,6 +1180,7 @@ final class ShelfViewModel: ObservableObject {
         isNotchHovered = false
         isNotchPinnedOpen = false
         showingNotchSetup = false
+        pendingPromoteSessionId = nil
         syncNotchVisualState()
     }
 
@@ -1089,12 +1195,19 @@ final class ShelfViewModel: ObservableObject {
             notchVisualState = nextState
         }
         if displayMode == .notch {
+            let activeCount = nonCollapsedSessionCount(in: activeSnap)
             notchController.updateLayout(
                 visualState: nextState,
-                sessionCount: activeSnap.sessions.count,
-                hasOverflow: activeSnap.sessions.count > 4
+                sessionCount: activeCount,
+                hasOverflow: activeCount > 4,
+                hasAgentTeamRow: showsAgentTeamRow,
+                hasWorktreeConfirmStrip: showsWorktreeConfirmStrip
             )
         }
+    }
+
+    private func nonCollapsedSessionCount(in snap: ShelfSnapshot) -> Int {
+        snap.sessions.filter { !$0.isCollapsed }.count
     }
 
     private func computeNotchVisualState() -> NotchVisualState {
@@ -1237,6 +1350,127 @@ final class ShelfViewModel: ObservableObject {
         }
     }
 
+    func togglePin(for session: SessionSnapshot) {
+        if previewDemoCrew && session.id.hasPrefix("demo-") {
+            lastStatusBanner = session.lifecycle.pinned ? "Demo preview: unpinned \(session.projectName)." : "Demo preview: pinned \(session.projectName)."
+            return
+        }
+        var next = session.lifecycle
+        if next.pinned {
+            next.pinned = false
+        } else {
+            next.pinned = true
+            next.snoozedUntil = nil
+            next.settledAt = nil
+        }
+        next.updatedAt = Date()
+        persistLifecycle(
+            next,
+            for: session,
+            message: next.pinned ? "Pinned \(session.projectName)." : "Unpinned \(session.projectName)."
+        )
+    }
+
+    func snooze(session: SessionSnapshot, seconds: TimeInterval, label: String) {
+        if previewDemoCrew && session.id.hasPrefix("demo-") {
+            lastStatusBanner = "Demo preview: snoozed \(session.projectName) for \(label)."
+            return
+        }
+        let now = Date()
+        var next = session.lifecycle
+        next.pinned = false
+        next.settledAt = nil
+        next.snoozedUntil = now.addingTimeInterval(max(60, seconds))
+        next.updatedAt = now
+        persistLifecycle(next, for: session, message: "Snoozed \(session.projectName) for \(label).")
+    }
+
+    func toggleSettle(for session: SessionSnapshot) {
+        let shouldWake = session.isCollapsed || session.lifecycle.isSettled
+        if previewDemoCrew && session.id.hasPrefix("demo-") {
+            lastStatusBanner = shouldWake ? "Demo preview: woke \(session.projectName)." : "Demo preview: settled \(session.projectName)."
+            return
+        }
+        let now = Date()
+        var next = session.lifecycle
+        if shouldWake {
+            next.settledAt = nil
+            next.snoozedUntil = nil
+        } else {
+            next.pinned = false
+            next.snoozedUntil = nil
+            next.settledAt = now
+        }
+        next.updatedAt = now
+        let message: String
+        if shouldWake {
+            message = "Resurfaced \(session.projectName)."
+        } else if session.needsAttention {
+            message = "Settled \(session.projectName) (stays visible until alerts clear)."
+        } else {
+            message = "Settled \(session.projectName)."
+        }
+        persistLifecycle(next, for: session, message: message)
+    }
+
+    func toggleAutoSettleExempt(for session: SessionSnapshot) {
+        if previewDemoCrew && session.id.hasPrefix("demo-") {
+            lastStatusBanner = "Demo preview: toggled auto-settle exemption for \(session.projectName)."
+            return
+        }
+        var next = session.lifecycle
+        next.autoSettleExempt.toggle()
+        next.updatedAt = Date()
+        let message = next.autoSettleExempt
+            ? "\(session.projectName) is exempt from auto-settle."
+            : "\(session.projectName) can auto-settle when idle."
+        persistLifecycle(next, for: session, message: message)
+    }
+
+    private func persistLifecycle(_ next: SessionLifecycleState, for session: SessionSnapshot, message: String) {
+        journal.recordSessionLifecycle(sessionId: session.id, state: next)
+        lastStatusBanner = message
+        Task {
+            await store.setLifecycle(sessionId: session.id, state: next)
+            await refreshNow()
+        }
+    }
+
+    func beginQuickJumpHold() {
+        let order = displayedSnapshot.listOrder
+            .filter { !$0.isCollapsed }
+            .map(\.id)
+        slotIndex.beginHold(order: order)
+    }
+
+    func endQuickJumpHold() {
+        slotIndex.endHold(refreshWith: nil)
+        quickJumpQuery = ""
+    }
+
+    func filteredSessions(from snap: ShelfSnapshot) -> [SessionSnapshot] {
+        let activeRows = snap.listOrder.filter { !$0.isCollapsed }
+        let ticketMap = SessionQuickJumpFilter.ticketIdsBySessionId(
+            sessions: activeRows,
+            badges: agentTeamBadges
+        )
+        return SessionQuickJumpFilter.filter(
+            activeRows,
+            query: quickJumpQuery,
+            ticketIdsBySessionId: ticketMap
+        )
+    }
+
+    @discardableResult
+    func jumpToSlot(_ slot: Int, onConfirmedFocus: (@MainActor () -> Void)? = nil) -> Bool {
+        guard let sessionId = slotIndex.sessionId(forSlot: slot),
+              let session = displayedSnapshot.listOrder.first(where: { $0.id == sessionId })
+        else { return false }
+        selectedSessionId = session.id
+        focus(session: session, onConfirmedFocus: onConfirmedFocus)
+        return true
+    }
+
     func changedFilesPreview(for session: SessionSnapshot) -> String? {
         if previewDemoCrew && session.id.hasPrefix("demo-") {
             switch session.id {
@@ -1256,6 +1490,113 @@ final class ShelfViewModel: ObservableObject {
         lastStatusBanner = "Copied worktree command to clipboard."
     }
 
+    func inspectWorktreeForCollision(session: SessionSnapshot) {
+        if previewDemoCrew {
+            lastStatusBanner = "Demo mode — worktree actions are disabled."
+            return
+        }
+        guard !isWorktreeBusy else { return }
+        guard let checkoutRoot = session.collisionWarning?.checkoutRoot
+            ?? session.gitCheckoutRoot
+            ?? session.workingDirectory,
+            !checkoutRoot.isEmpty else {
+            lastStatusBanner = "No Git checkout path available for worktree inspection."
+            return
+        }
+        isWorktreeBusy = true
+        isPromotingWorktree = false
+        worktreeInspectionByRoot.removeValue(forKey: checkoutRoot)
+        pendingPromoteSessionId = session.id
+        let manager = worktreeManager
+        let sessionId = session.id
+        Task.detached(priority: .userInitiated) { [weak self, manager] in
+            let inspection = manager.inspect(
+                path: checkoutRoot,
+                explicitBranch: nil,
+                explicitDestinationPath: nil
+            )
+            await self?.applyWorktreeInspection(inspection, for: checkoutRoot, sessionId: sessionId)
+        }
+    }
+
+    private func applyWorktreeInspection(
+        _ inspection: WorktreeInspection,
+        for checkoutRoot: String,
+        sessionId: String
+    ) {
+        isWorktreeBusy = false
+        // Guard against cancel/dismiss race while inspection was in flight.
+        guard pendingPromoteSessionId == sessionId else { return }
+        worktreeInspectionByRoot[checkoutRoot] = inspection
+    }
+
+    func cancelPendingPromote() {
+        pendingPromoteSessionId = nil
+    }
+
+    func confirmPromoteWorktree(for checkoutRoot: String) {
+        if previewDemoCrew {
+            lastStatusBanner = "Demo mode — worktree actions are disabled."
+            return
+        }
+        guard !isWorktreeBusy else { return }
+        guard let inspection = worktreeInspectionByRoot[checkoutRoot], inspection.canPromote else {
+            lastStatusBanner = worktreeInspectionByRoot[checkoutRoot]?.refusalDetail
+                ?? "Inspect the checkout first before promoting a worktree."
+            return
+        }
+        isWorktreeBusy = true
+        isPromotingWorktree = true
+        let manager = worktreeManager
+        let proposedBranch = inspection.proposedBranch
+        let proposedPath = inspection.proposedPath
+        Task.detached(priority: .userInitiated) { [weak self, manager] in
+            let result = manager.promote(
+                path: checkoutRoot,
+                explicitBranch: proposedBranch,
+                explicitDestinationPath: proposedPath
+            )
+            await self?.applyWorktreePromotion(result, for: checkoutRoot)
+        }
+    }
+
+    private func applyWorktreePromotion(_ result: WorktreeOperationResult, for checkoutRoot: String) {
+        isWorktreeBusy = false
+        isPromotingWorktree = false
+        if let updatedInspection = result.inspection {
+            worktreeInspectionByRoot[checkoutRoot] = updatedInspection
+        }
+        if result.succeeded, let createdPath = result.createdPath, let createdBranch = result.createdBranch {
+            pendingPromoteSessionId = nil
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(createdPath, forType: .string)
+            lastStatusBanner = "Created worktree at \(createdPath) (\(createdBranch)) — path copied."
+        } else {
+            lastStatusBanner = result.message
+        }
+    }
+
+    private func refreshUsageQuotaOffMainActor() {
+        let localJournal = journal
+        Task.detached(priority: .utility) { [weak self, localJournal] in
+            let events = localJournal.loadEvents()
+            let report = UsageQuotaAnalyzer.analyze(
+                events: events,
+                now: Date(),
+                config: UsageQuotaConfig(enabled: true)
+            )
+            await self?.applyUsageQuotaReport(report)
+        }
+    }
+
+    private func applyUsageQuotaReport(_ report: UsageQuotaReport) {
+        guard usageReadoutEnabled else {
+            usageQuotaReport = UsageQuotaAnalyzer.disabledReport()
+            return
+        }
+        usageQuotaReport = report
+    }
+
     func refreshNow() async {
         _ = await journal.replay(into: store)
         let scanner = self.discovery
@@ -1271,19 +1612,36 @@ final class ShelfViewModel: ObservableObject {
         for (sessionId, label) in journal.loadSessionLabels() {
             await store.setCustomLabel(sessionId: sessionId, label: label)
         }
+        let diskLifecycles = journal.loadSessionLifecycles()
+        for (sessionId, state) in diskLifecycles {
+            await store.setLifecycle(sessionId: sessionId, state: state)
+        }
         let next = await store.snapshot()
+        // Persist woke-up lifecycle transitions idempotently (never writes auto-settle).
+        for session in next.sessions {
+            if let diskState = diskLifecycles[session.id], session.lifecycle != diskState {
+                journal.recordSessionLifecycle(sessionId: session.id, state: session.lifecycle)
+            } else if let diskState = diskLifecycles[session.launchId], session.lifecycle != diskState {
+                journal.recordSessionLifecycle(sessionId: session.launchId, state: session.lifecycle)
+            }
+        }
         if !next.sessions.isEmpty && previewDemoCrew {
             previewDemoCrew = false
         }
         if !next.sessions.isEmpty && !hasShownFirstRunWelcome {
             hasShownFirstRunWelcome = true
         }
-        let activeOrder = (previewDemoCrew ? Self.makeDemoSnapshot() : next).listOrder
+        let activeSnap = previewDemoCrew ? Self.makeDemoSnapshot() : next
+        let activeOrder = activeSnap.listOrder
+        let visibleOrder = activeOrder.filter { !$0.isCollapsed }
+        if slotIndex.isFrozen {
+            slotIndex.sync(order: activeSnap.sessions.map(\.id))
+        }
         // Keep the user's currently selected row stable across live event bursts!
         if let current = selectedSessionId, !activeOrder.contains(where: { $0.id == current }) {
-            selectedSessionId = activeOrder.first?.id
+            selectedSessionId = visibleOrder.first?.id ?? activeOrder.first?.id
         } else if selectedSessionId == nil {
-            selectedSessionId = activeOrder.first?.id
+            selectedSessionId = visibleOrder.first?.id ?? activeOrder.first?.id
         }
         snapshot = next
         jumpBackTarget = jumpBackTracker.peek()
@@ -1294,9 +1652,80 @@ final class ShelfViewModel: ObservableObject {
         if pollCounter == 1 || pollCounter % 3 == 0 {
             let uniqueDirs = Array(Set(next.sessions.compactMap(\.workingDirectory).filter { !$0.isEmpty }))
             let events = journal.loadEvents()
-            let since24h = Date().addingTimeInterval(-86400)
+            let now = Date()
+            let since24h = now.addingTimeInterval(-86400)
             todayInsights = WorkflowInsightsAnalyzer.analyze(events: events, since: since24h, windowDays: 1)
+            if usageReadoutEnabled {
+                usageQuotaReport = UsageQuotaAnalyzer.analyze(
+                    events: events,
+                    now: now,
+                    config: UsageQuotaConfig(enabled: true)
+                )
+            } else if usageQuotaReport.isEnabled {
+                usageQuotaReport = UsageQuotaAnalyzer.disabledReport(now: now)
+            }
             refreshChangedFiles(for: uniqueDirs)
+            refreshAgentTeamBoards(sessions: next.listOrder)
+        }
+    }
+
+    /// Low-cadence (every 3rd poll), read-only agent-team board aggregation off the main actor.
+    private func refreshAgentTeamBoards(sessions: [SessionSnapshot]) {
+        if previewDemoCrew {
+            let previouslyShowing = showsAgentTeamRow
+            if !agentTeamBadges.isEmpty { agentTeamBadges = [] }
+            if agentTeamDroppedRootCount != 0 { agentTeamDroppedRootCount = 0 }
+            if showsAgentTeamRow != previouslyShowing {
+                syncNotchVisualState()
+            }
+            return
+        }
+        guard !boardRefreshInFlight else { return }
+        let dirs = sessions.compactMap { $0.gitCheckoutRoot ?? $0.workingDirectory }.filter { !$0.isEmpty }
+        boardRefreshInFlight = true
+        let aggregator = boardAggregator
+        Task.detached(priority: .utility) { [weak self, aggregator] in
+            let result = await aggregator.refresh(directories: dirs)
+            await self?.applyAgentTeam(result)
+        }
+    }
+
+    private func applyAgentTeam(_ result: AgentTeamAggregate) {
+        boardRefreshInFlight = false
+        if previewDemoCrew {
+            let previouslyShowing = showsAgentTeamRow
+            if !agentTeamBadges.isEmpty { agentTeamBadges = [] }
+            if agentTeamDroppedRootCount != 0 { agentTeamDroppedRootCount = 0 }
+            if showsAgentTeamRow != previouslyShowing {
+                syncNotchVisualState()
+            }
+            return
+        }
+        let previouslyShowing = showsAgentTeamRow
+        if agentTeamBadges != result.badges {
+            agentTeamBadges = result.badges
+        }
+        if agentTeamDroppedRootCount != result.droppedRootCount {
+            agentTeamDroppedRootCount = result.droppedRootCount
+        }
+        if showsAgentTeamRow != previouslyShowing {
+            syncNotchVisualState()
+        }
+        // Always advance the tracker so enabling notifications later never fires a backlog.
+        let alerts = agentTeamAlerts.update(with: result.badges)
+        guard notifyOnEscalations else { return }
+        for alert in alerts {
+            let title: String
+            let body: String
+            switch alert.kind {
+            case .escalation:
+                title = "\(alert.project): agent team escalation"
+                body = "\(alert.ticketId) hit the review/QA cycle limit."
+            case .approval:
+                title = "\(alert.project): approval needed"
+                body = "\(alert.ticketId) is paused for human approval."
+            }
+            deliverEscalationNotification(id: alert.key, title: title, body: body)
         }
     }
 
@@ -1375,8 +1804,8 @@ final class ShelfViewModel: ObservableObject {
         }
     }
 
-    func moveSelection(delta: Int) {
-        let rows = displayedSnapshot.listOrder
+    func moveSelection(delta: Int, in suppliedRows: [SessionSnapshot]? = nil) {
+        let rows = suppliedRows ?? displayedSnapshot.listOrder.filter { !$0.isCollapsed }
         guard !rows.isEmpty else { return }
         guard let currentId = selectedSessionId,
               let idx = rows.firstIndex(where: { $0.id == currentId })
@@ -1388,16 +1817,25 @@ final class ShelfViewModel: ObservableObject {
         selectedSessionId = rows[nextIdx].id
     }
 
-    func focusSelected() {
-        guard let id = selectedSessionId,
-              let session = displayedSnapshot.listOrder.first(where: { $0.id == id })
-        else { return }
-        focus(session: session)
+    @discardableResult
+    func focusSelected(in suppliedRows: [SessionSnapshot]? = nil, onConfirmedFocus: (@MainActor () -> Void)? = nil) -> Bool {
+        let rows = suppliedRows ?? displayedSnapshot.listOrder.filter { !$0.isCollapsed }
+        guard !rows.isEmpty else { return false }
+        let target: SessionSnapshot
+        if let id = selectedSessionId,
+           let match = rows.first(where: { $0.id == id }) {
+            target = match
+        } else {
+            target = rows[0]
+            selectedSessionId = target.id
+        }
+        focus(session: target, onConfirmedFocus: onConfirmedFocus)
+        return true
     }
 
     func focusNextAttention() {
         let candidates = displayedSnapshot.listOrder.filter {
-            $0.needsAttention || ($0.state == .readyForReview && $0.hasUnreadUpdates)
+            !$0.isCollapsed && ($0.needsAttention || ($0.state == .readyForReview && $0.hasUnreadUpdates))
         }
         guard !candidates.isEmpty else {
             lastStatusBanner = "All sessions are quiet and healthy."
@@ -1418,7 +1856,7 @@ final class ShelfViewModel: ObservableObject {
         focus(session: next)
     }
 
-    func focus(session: SessionSnapshot) {
+    func focus(session: SessionSnapshot, onConfirmedFocus: (@MainActor () -> Void)? = nil) {
         if previewDemoCrew && session.id.hasPrefix("demo-") {
             lastStatusBanner = "Demo preview: start Claude Code, Codex CLI, or Antigravity to focus live windows."
             return
@@ -1516,6 +1954,7 @@ final class ShelfViewModel: ObservableObject {
                 }
 
                 self.lastStatusBanner = "Focused \(destination)"
+                onConfirmedFocus?()
                 self.journal.recordFocusCursor(sessionId: session.id, revision: displayedRevision)
                 await self.store.markFocused(sessionId: session.id, displayedRevision: displayedRevision)
                 await self.refreshNow()
@@ -2059,6 +2498,31 @@ struct NotchPerchView: View {
         .frame(height: notchHeight)
     }
 
+    private var agentTeamRow: some View {
+        HStack(spacing: 6) {
+            ForEach(Array(model.agentTeamBadges.prefix(BoardStatusAggregator.defaultMaxBoards))) { badge in
+                AgentTeamBadgeLabel(
+                    badge: badge,
+                    compact: true,
+                    showStatus: model.agentTeamBadges.count <= 2
+                )
+                    .padding(.horizontal, 6)
+                    .frame(height: 18)
+                    .background(Color.white.opacity(0.09))
+                    .clipShape(Capsule())
+            }
+            if model.agentTeamDroppedRootCount > 0 {
+                Text("+\(model.agentTeamDroppedRootCount)")
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundStyle(Color.white.opacity(0.6))
+                    .accessibilityLabel("\(model.agentTeamDroppedRootCount) more agent team boards")
+            }
+            Spacer(minLength: 0)
+        }
+        .frame(height: 18)
+        .padding(.horizontal, 14)
+    }
+
     private func expandedTrayBody(snap: ShelfSnapshot, now: Date) -> some View {
         let allSessions = snap.sessions
         let stageSessions = Array(allSessions.prefix(4))
@@ -2156,6 +2620,11 @@ struct NotchPerchView: View {
                     .padding(.horizontal, 14)
                 }
                 .frame(height: 28)
+            }
+
+            // Read-only agent-team board status (ADR-004); hidden when no board repos are live.
+            if model.showsAgentTeamRow {
+                agentTeamRow
             }
 
             // Inline Setup card, active session detail card, or onboarding card
@@ -2390,16 +2859,21 @@ struct NotchPerchView: View {
                 }
                 .help("Copy privacy-safe handoff brief")
 
-                if let collision = active.collisionWarning {
+                if active.collisionWarning != nil {
                     notchActionPill(title: "Worktree", tint: Color.orange.opacity(0.35)) {
-                        model.copyWorktreeRecommendation(collision.recommendation)
+                        model.inspectWorktreeForCollision(session: active)
                     }
-                    .help("Copy git worktree isolation command")
+                    .help("Inspect Git checkout before creating an isolated sibling worktree")
                 }
 
                 Spacer(minLength: 0)
             }
             .padding(.top, 2)
+
+            if let collision = active.collisionWarning,
+               model.pendingPromoteSessionId == active.id {
+                notchWorktreeConfirmStrip(collision: collision)
+            }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
@@ -2411,6 +2885,57 @@ struct NotchPerchView: View {
             model.focus(session: active)
         }
         .padding(.horizontal, 14)
+    }
+
+    @ViewBuilder
+    private func notchWorktreeConfirmStrip(collision: CollisionWarning) -> some View {
+        let inspection = model.worktreeInspectionByRoot[collision.checkoutRoot]
+        VStack(alignment: .leading, spacing: 4) {
+            if model.isWorktreeBusy && inspection == nil {
+                Text("Inspecting Git checkout…")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(Color.white.opacity(0.75))
+            } else if let inspection {
+                if inspection.canPromote {
+                    Text("Create \(inspection.proposedBranch)?")
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Color.white)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    HStack(spacing: 5) {
+                        notchActionPill(title: model.isPromotingWorktree ? "Creating…" : "Confirm", tint: Color.green.opacity(0.45)) {
+                            model.confirmPromoteWorktree(for: collision.checkoutRoot)
+                        }
+                        .disabled(model.isWorktreeBusy)
+                        notchActionPill(title: "Copy", tint: Color.white.opacity(0.14)) {
+                            model.copyWorktreeRecommendation(collision.recommendation)
+                        }
+                        notchActionPill(title: "Cancel", tint: Color.white.opacity(0.12)) {
+                            model.cancelPendingPromote()
+                        }
+                    }
+                } else {
+                    Text(inspection.refusalDetail ?? "Cannot promote worktree.")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(Color.orange)
+                        .lineLimit(2)
+                    HStack(spacing: 5) {
+                        notchActionPill(title: "Copy", tint: Color.white.opacity(0.14)) {
+                            model.copyWorktreeRecommendation(collision.recommendation)
+                        }
+                        notchActionPill(title: "Cancel", tint: Color.white.opacity(0.12)) {
+                            model.cancelPendingPromote()
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.black.opacity(0.28))
+        .clipShape(RoundedRectangle(cornerRadius: 7))
+        .padding(.top, 2)
     }
 
     private func notchActionPill(
@@ -2631,6 +3156,57 @@ private enum PopoverTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+/// Read-only agent-team badge (ADR-004): project, active ticket + status, red dot when attention is needed.
+/// `compact` renders the white-on-black notch chip; otherwise a system-styled popover line.
+private struct AgentTeamBadgeLabel: View {
+    let badge: AgentTeamBadge
+    let compact: Bool
+    var showStatus: Bool = true
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "person.3.sequence")
+                .font(.system(size: compact ? 8.5 : 10))
+                .foregroundStyle(compact ? Color.white.opacity(0.7) : Color.secondary)
+                .fixedSize()
+            Text(badge.project)
+                .font(.system(size: compact ? 10 : 11, weight: .semibold))
+                .foregroundStyle(compact ? Color.white : Color.primary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .layoutPriority(1)
+            if let ticket = badge.activeTicketId {
+                Text(
+                    (!compact || showStatus)
+                        ? [ticket, badge.activeTicketStatus].compactMap { $0 }.joined(separator: " ")
+                        : ticket
+                )
+                .font(.system(.caption2, design: .monospaced))
+                .foregroundStyle(compact ? Color.white.opacity(0.6) : Color.secondary)
+                .lineLimit(1)
+            }
+            if badge.needsAttention {
+                Circle()
+                    .fill(Color.red)
+                    .frame(width: 6, height: 6)
+                    .fixedSize()
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Self.accessibilityText(for: badge))
+    }
+
+    static func accessibilityText(for badge: AgentTeamBadge) -> String {
+        var text = "Agent team \(badge.project): \(badge.activeTicketId ?? "no active ticket") \(badge.activeTicketStatus ?? "")"
+            .trimmingCharacters(in: .whitespaces) + "."
+        text += " \(badge.escalationCount) escalation\(badge.escalationCount == 1 ? "" : "s")."
+        if badge.humanApprovalNeeded {
+            text += " Approval needed."
+        }
+        return text
+    }
+}
+
 /// "Pocket Roster" menu bar popover listing sessions with Needs you / alerts pinned first,
 /// elapsed duration badges, changed-file previews, 1-click Copy Handoff, inline task labels,
 /// keyboard navigation (↑↓↩⎋), and an always-accessible "Setup & Flow" tab.
@@ -2639,10 +3215,14 @@ struct SessionPopoverView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dismiss) private var dismiss
     @State private var activeTab: PopoverTab = .sessions
+    @FocusState private var isSearchFocused: Bool
 
     var body: some View {
         let activeSnap = model.displayedSnapshot
+        let visibleRows = model.filteredSessions(from: activeSnap)
+        let collapsedRows = activeSnap.listOrder.filter(\.isCollapsed)
         let attentionCount = activeSnap.sessions.filter(\.needsAttention).count
+        let nonCollapsedCount = activeSnap.sessions.filter { !$0.isCollapsed }.count
         let now = Date()
 
         VStack(alignment: .leading, spacing: 10) {
@@ -2683,7 +3263,7 @@ struct SessionPopoverView: View {
                         .foregroundStyle(Color.red)
                         .clipShape(Capsule())
                 } else {
-                    Text("\(activeSnap.sessions.count) session\(activeSnap.sessions.count == 1 ? "" : "s")")
+                    Text("\(nonCollapsedCount) session\(nonCollapsedCount == 1 ? "" : "s")")
                         .font(.system(.caption, design: .monospaced))
                         .foregroundStyle(.secondary)
                 }
@@ -2702,14 +3282,73 @@ struct SessionPopoverView: View {
             } else if activeSnap.listOrder.isEmpty {
                 emptySessionsContent
             } else {
+                TextField("Jump (1–9, project, branch, TKT-…)", text: $model.quickJumpQuery)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption)
+                    .focused($isSearchFocused)
+                    .onSubmit {
+                        model.focusSelected(in: visibleRows) { dismiss() }
+                    }
+
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 6) {
-                        ForEach(activeSnap.listOrder, id: \.id) { session in
-                            sessionRow(session, now: now)
+                        if visibleRows.isEmpty {
+                            Text(model.quickJumpQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                 ? "All active sessions are collapsed."
+                                 : "No matching sessions.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .padding(.vertical, 6)
+                                .padding(.horizontal, 4)
+                        } else {
+                            ForEach(visibleRows, id: \.id) { session in
+                                sessionRow(session, now: now)
+                            }
+                        }
+
+                        if !collapsedRows.isEmpty {
+                            Button {
+                                model.showCollapsedSessions.toggle()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: model.showCollapsedSessions ? "chevron.down" : "chevron.right")
+                                        .font(.caption2)
+                                    Text("\(activeSnap.collapsedCount) collapsed (\(activeSnap.settledCount) settled, \(activeSnap.snoozedCount) snoozed)")
+                                        .font(.caption2.weight(.semibold))
+                                    Spacer()
+                                }
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 4)
+                            }
+                            .buttonStyle(.plain)
+
+                            if model.showCollapsedSessions {
+                                ForEach(collapsedRows, id: \.id) { session in
+                                    collapsedSessionRow(session, now: now)
+                                }
+                            }
                         }
                     }
                 }
                 .frame(maxHeight: 340)
+            }
+
+            if activeTab == .sessions && !model.agentTeamBadges.isEmpty {
+                Divider()
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Agent team")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ForEach(model.agentTeamBadges) { badge in
+                        AgentTeamBadgeLabel(badge: badge, compact: false)
+                    }
+                    if model.agentTeamDroppedRootCount > 0 {
+                        Text("+\(model.agentTeamDroppedRootCount) more")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
 
             if let message = model.lastStatusBanner {
@@ -2748,19 +3387,25 @@ struct SessionPopoverView: View {
         .padding(12)
         .frame(width: 400)
         .focusable()
+        .onAppear {
+            model.beginQuickJumpHold()
+        }
+        .onDisappear {
+            model.endQuickJumpHold()
+        }
         .onKeyPress(.upArrow) {
-            guard model.editingLabelSessionId == nil else { return .ignored }
-            model.moveSelection(delta: -1)
+            guard activeTab == .sessions, model.editingLabelSessionId == nil else { return .ignored }
+            model.moveSelection(delta: -1, in: visibleRows)
             return .handled
         }
         .onKeyPress(.downArrow) {
-            guard model.editingLabelSessionId == nil else { return .ignored }
-            model.moveSelection(delta: 1)
+            guard activeTab == .sessions, model.editingLabelSessionId == nil else { return .ignored }
+            model.moveSelection(delta: 1, in: visibleRows)
             return .handled
         }
         .onKeyPress(.return) {
-            guard model.editingLabelSessionId == nil else { return .ignored }
-            model.focusSelected()
+            guard activeTab == .sessions, model.editingLabelSessionId == nil else { return .ignored }
+            model.focusSelected(in: visibleRows) { dismiss() }
             return .handled
         }
         .onKeyPress(.escape) {
@@ -2768,7 +3413,26 @@ struct SessionPopoverView: View {
                 model.editingLabelSessionId = nil
                 return .handled
             }
+            if !model.quickJumpQuery.isEmpty {
+                model.quickJumpQuery = ""
+                return .handled
+            }
             dismiss()
+            return .handled
+        }
+        .onKeyPress(characters: CharacterSet(charactersIn: "123456789"), phases: .down) { press in
+            guard activeTab == .sessions,
+                  model.editingLabelSessionId == nil,
+                  let digit = Int(press.characters),
+                  (1...9).contains(digit) else {
+                return .ignored
+            }
+            if isSearchFocused {
+                guard press.modifiers.contains(.command) else { return .ignored }
+            } else {
+                guard press.modifiers.isEmpty else { return .ignored }
+            }
+            model.jumpToSlot(digit) { dismiss() }
             return .handled
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: activeSnap.sessions.count)
@@ -2817,6 +3481,22 @@ struct SessionPopoverView: View {
                     )
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 5) {
+                            if let slot = model.slotIndex.slot(forSessionId: session.id) {
+                                Text("\(slot)")
+                                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 1)
+                                    .background(Color.secondary.opacity(0.16))
+                                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                                    .fixedSize()
+                            }
+                            if session.lifecycle.pinned {
+                                Image(systemName: "pin.fill")
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(Color.accentColor)
+                                    .fixedSize()
+                            }
                             Text(session.projectName)
                                 .font(.subheadline.weight(.semibold))
                                 .lineLimit(1)
@@ -2895,7 +3575,7 @@ struct SessionPopoverView: View {
                 }
                 .padding(.horizontal, 10)
             } else {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     Button {
                         model.copyHandoff(for: session)
                     } label: {
@@ -2916,32 +3596,198 @@ struct SessionPopoverView: View {
                     .controlSize(.mini)
                     .help("Pin a short local task note on this session")
 
+                    Button {
+                        model.togglePin(for: session)
+                    } label: {
+                        Image(systemName: session.lifecycle.pinned ? "pin.slash" : "pin")
+                            .font(.caption2)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .fixedSize()
+                    .help(session.lifecycle.pinned ? "Unpin session" : "Pin session above normal active work")
+
+                    Menu {
+                        Button("30m") { model.snooze(session: session, seconds: 1800, label: "30m") }
+                        Button("1h") { model.snooze(session: session, seconds: 3600, label: "1h") }
+                        Button("4h") { model.snooze(session: session, seconds: 14_400, label: "4h") }
+                        Button("1d") { model.snooze(session: session, seconds: 86_400, label: "1d") }
+                    } label: {
+                        Image(systemName: "moon.zzz")
+                            .font(.caption2)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .controlSize(.mini)
+                    .fixedSize()
+                    .help("Snooze session")
+
+                    Button {
+                        model.toggleSettle(for: session)
+                    } label: {
+                        Image(systemName: session.lifecycle.isSettled ? "arrow.uturn.backward.circle" : "checkmark.circle")
+                            .font(.caption2)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .fixedSize()
+                    .help(session.lifecycle.isSettled ? "Unsettle session" : "Settle finished session (collapses without closing)")
+
+                    Menu {
+                        Button(session.lifecycle.autoSettleExempt ? "Allow auto-settle" : "Exempt from auto-settle") {
+                            model.toggleAutoSettleExempt(for: session)
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.caption2)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .controlSize(.mini)
+                    .fixedSize()
+                    .help("More lifecycle options")
+
                     Spacer()
                 }
                 .padding(.horizontal, 10)
             }
 
             if let collision = session.collisionWarning {
-                HStack(spacing: 6) {
-                    Image(systemName: "arrow.triangle.branch")
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
-                    Text(collision.recommendation)
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer()
-                    Button("Copy worktree cmd") {
-                        model.copyWorktreeRecommendation(collision.recommendation)
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                        Text(collision.recommendation)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer()
+                        Button("Inspect / Promote…") {
+                            model.inspectWorktreeForCollision(session: session)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+                        .fixedSize()
+                        .disabled(model.isWorktreeBusy)
+                        Button("Copy cmd") {
+                            model.copyWorktreeRecommendation(collision.recommendation)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .fixedSize()
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+
+                    if model.pendingPromoteSessionId == session.id {
+                        popoverWorktreeConfirmPanel(collision: collision)
+                    }
                 }
                 .padding(.horizontal, 10)
                 .padding(.bottom, 4)
             }
         }
+    }
+
+    @ViewBuilder
+    private func popoverWorktreeConfirmPanel(collision: CollisionWarning) -> some View {
+        let inspection = model.worktreeInspectionByRoot[collision.checkoutRoot]
+        VStack(alignment: .leading, spacing: 5) {
+            if model.isWorktreeBusy && inspection == nil {
+                Text("Inspecting Git checkout…")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else if let inspection {
+                HStack(spacing: 6) {
+                    Text(inspection.isDirty ? "DIRTY" : "CLEAN")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundStyle(inspection.isDirty ? Color.orange : Color.green)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background((inspection.isDirty ? Color.orange : Color.green).opacity(0.16))
+                        .clipShape(Capsule())
+                    if let branch = inspection.currentBranch {
+                        Text("from @\(branch)")
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+
+                if inspection.canPromote {
+                    Text("Branch: \(inspection.proposedBranch)")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text("Path: \(inspection.proposedPath)")
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                } else {
+                    Text(inspection.refusalDetail ?? "Cannot promote this checkout.")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                HStack(spacing: 6) {
+                    Spacer()
+                    Button("Cancel") {
+                        model.cancelPendingPromote()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+
+                    Button(model.isPromotingWorktree ? "Promoting…" : "Confirm Promote") {
+                        model.confirmPromoteWorktree(for: collision.checkoutRoot)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                    .disabled(!inspection.canPromote || model.isWorktreeBusy)
+                }
+            }
+        }
+        .padding(7)
+        .background(Color.secondary.opacity(0.1))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    @ViewBuilder
+    private func collapsedSessionRow(_ session: SessionSnapshot, now: Date) -> some View {
+        HStack(spacing: 8) {
+            Text(session.lifecycleBucket == .snoozed ? "SNOOZED" : "SETTLED")
+                .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 4)
+                .padding(.vertical, 1)
+                .background(Color.secondary.opacity(0.14))
+                .clipShape(Capsule())
+                .fixedSize()
+            Text(session.projectName)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            if let branch = session.gitBranch {
+                Text("@\(branch)")
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            Text(session.elapsedDurationString(at: now))
+                .font(.system(size: 9.5, design: .monospaced))
+                .foregroundStyle(.tertiary)
+            Button(session.lifecycleBucket == .snoozed ? "Wake" : "Unsettle") {
+                model.toggleSettle(for: session)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .fixedSize()
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(Color.secondary.opacity(0.06))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
     @ViewBuilder
@@ -2967,6 +3813,9 @@ struct SessionPopoverView: View {
                 .padding(8)
                 .background(Color.secondary.opacity(0.08))
                 .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                // 1b. Opt-in Local Usage & Quota Headroom (ADR-008)
+                usageQuotaCard
 
                 // 2. Display Mode
                 VStack(alignment: .leading, spacing: 6) {
@@ -3076,6 +3925,129 @@ struct SessionPopoverView: View {
             }
         }
         .frame(maxHeight: 340)
+    }
+
+    @ViewBuilder
+    private var usageQuotaCard: some View {
+        let activeRollup = model.usageQuotaReport.rollup(for: model.selectedUsageWindow)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Usage & Quota Headroom (Local Only)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if model.usageReadoutEnabled {
+                    quotaWarningBadge(for: activeRollup.warningLevel)
+                }
+            }
+
+            Toggle("Show local usage & quota headroom", isOn: $model.usageReadoutEnabled)
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .font(.caption)
+                .help("Opt-in & zero-network. Summarizes burn vs wait time and any usage/rate-limit fields already stored in your local event journal.")
+
+            if !model.usageReadoutEnabled {
+                Text("Opt-in & zero-network. Reads only metadata already in your local event journal.")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Picker("Usage Window", selection: $model.selectedUsageWindow) {
+                    ForEach(UsageWindow.allCases, id: \.self) { window in
+                        Text(window.rawValue).tag(window)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .controlSize(.mini)
+
+                HStack(spacing: 8) {
+                    flowStatTile(title: "Burn", value: formatDuration(activeRollup.activeBurnSeconds))
+                        .help("Active agent execution time (capped at 30m per gap)")
+                    flowStatTile(title: "Wait", value: formatDuration(activeRollup.totalWaitSeconds))
+                        .help("Approval wait plus reported rate-limit wait time")
+                    flowStatTile(title: "Rate Limits", value: "\(activeRollup.totalRateLimitHits)")
+                        .help("Rate-limit hits reported by local hooks")
+                    flowStatTile(
+                        title: "Quota",
+                        value: activeRollup.latestQuotaPercentRemaining.map { "\(Int($0.rounded()))%" } ?? "—"
+                    )
+                    .help("Latest remaining quota percentage reported by local hooks (never fabricated)")
+                }
+
+                if activeRollup.hasReportedTokenData {
+                    let inText = activeRollup.totalInputTokens.map { "\($0)" } ?? "—"
+                    let outText = activeRollup.totalOutputTokens.map { "\($0)" } ?? "—"
+                    let cacheText = activeRollup.totalCacheReadTokens.map { "\($0)" } ?? "—"
+                    Text("Reported tokens: in \(inText) · out \(outText) · cache \(cacheText)")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                } else {
+                    Text("No token/quota fields reported by local hooks yet.")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+
+                if !activeRollup.byProvider.isEmpty {
+                    VStack(alignment: .leading, spacing: 3) {
+                        ForEach(activeRollup.byProvider, id: \.provider) { prov in
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(quotaWarningColor(for: prov.warningLevel))
+                                    .frame(width: 6, height: 6)
+                                Text(prov.provider.displayName)
+                                    .font(.caption2.weight(.medium))
+                                Spacer()
+                                Text("burn \(formatDuration(prov.activeBurnSeconds)) · wait \(formatDuration(prov.totalWaitSeconds))")
+                                    .font(.system(size: 9.5, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                if prov.rateLimitHits > 0 {
+                                    Text("\(prov.rateLimitHits) RL")
+                                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(.orange)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+            }
+        }
+        .padding(8)
+        .background(Color.secondary.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    @ViewBuilder
+    private func quotaWarningBadge(for level: QuotaWarningLevel) -> some View {
+        let label: String = {
+            switch level {
+            case .ok: return "OK"
+            case .warning: return "Warning"
+            case .critical: return "Critical"
+            case .unavailable: return "No data"
+            }
+        }()
+        let tint = quotaWarningColor(for: level)
+        Text(label)
+            .font(.system(size: 9, weight: .bold, design: .monospaced))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1.5)
+            .background(tint.opacity(0.16))
+            .clipShape(Capsule())
+    }
+
+    private func quotaWarningColor(for level: QuotaWarningLevel) -> Color {
+        switch level {
+        case .ok: return .green
+        case .warning: return .orange
+        case .critical: return .red
+        case .unavailable: return .secondary
+        }
     }
 
     @ViewBuilder

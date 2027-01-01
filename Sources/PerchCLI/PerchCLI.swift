@@ -34,6 +34,7 @@ public struct PerchCLI: Sendable {
     private let focusCoordinator: FocusCoordinator
     private let artPackLoader: ArtPackLoader
     private let gitInspector: any GitDiffInspecting
+    private let worktreeManager: any GitWorktreeManaging
     private let isStdoutTTY: Bool
     private let environment: [String: String]
 
@@ -45,6 +46,7 @@ public struct PerchCLI: Sendable {
         focusCoordinator: FocusCoordinator? = nil,
         artPackLoader: ArtPackLoader = ArtPackLoader(),
         gitInspector: any GitDiffInspecting = SystemGitInspector(),
+        worktreeManager: any GitWorktreeManaging = SystemWorktreeManager(),
         isStdoutTTY: Bool = false,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) {
@@ -66,6 +68,7 @@ public struct PerchCLI: Sendable {
         )
         self.artPackLoader = artPackLoader
         self.gitInspector = gitInspector
+        self.worktreeManager = worktreeManager
         self.isStdoutTTY = isStdoutTTY
         self.environment = environment
     }
@@ -107,10 +110,24 @@ public struct PerchCLI: Sendable {
             return await runNext(args: Array(args.dropFirst()), useColor: useColor)
         case "insights":
             return runInsights(args: Array(args.dropFirst()), useColor: useColor)
+        case "worktree":
+            return runWorktree(args: Array(args.dropFirst()), useColor: useColor)
         case "handoff":
             return await runHandoff(args: Array(args.dropFirst()))
         case "label":
             return await runLabel(args: Array(args.dropFirst()))
+        case "pin":
+            return await runPin(args: Array(args.dropFirst()), pinned: true)
+        case "unpin":
+            return await runPin(args: Array(args.dropFirst()), pinned: false)
+        case "snooze":
+            return await runSnooze(args: Array(args.dropFirst()))
+        case "settle":
+            return await runSettle(args: Array(args.dropFirst()), settled: true)
+        case "unsettle":
+            return await runSettle(args: Array(args.dropFirst()), settled: false)
+        case "exempt":
+            return await runExempt(args: Array(args.dropFirst()))
         case "hook":
             return await runHook(args: Array(args.dropFirst()), stdinData: stdinData, stdinProvider: stdinProvider)
         case "focus":
@@ -775,6 +792,7 @@ public struct PerchCLI: Sendable {
         streamWriter: (@Sendable (String) -> Void)?
     ) async -> CLIResult {
         var jsonOutput = false
+        var showAll = false
         var watch = false
         var intervalSeconds: Double = 2.0
         var maxIterations: Int?
@@ -785,6 +803,9 @@ public struct PerchCLI: Sendable {
             switch arg {
             case "--json":
                 jsonOutput = true
+                i += 1
+            case "--all":
+                showAll = true
                 i += 1
             case "--watch", "-w":
                 watch = true
@@ -808,10 +829,13 @@ public struct PerchCLI: Sendable {
                 i += 2
             case "-h", "--help":
                 return CLIResult(exitCode: 0, stdout: """
-                Usage: perch status [--json] [--watch [seconds]] [--iterations N]
+                Usage: perch status [--all] [--json] [--watch [seconds]] [--iterations N]
 
                 Show the current Pixel Perch shelf snapshot by combining live process discovery
                 with recent privacy-safe hook events, stuck-loop alerts, and checkout collisions.
+
+                Options:
+                  --all   Include collapsed (snoozed and settled) sessions
 
                 """)
             default:
@@ -823,7 +847,7 @@ public struct PerchCLI: Sendable {
             let limit = maxIterations ?? Int.max
             var collected = ""
             for tick in 0..<limit {
-                let single = await renderStatusOnce(jsonOutput: jsonOutput, useColor: useColor)
+                let single = await renderStatusOnce(jsonOutput: jsonOutput, showAll: showAll, useColor: useColor)
                 let frame = (isStdoutTTY && !jsonOutput && tick > 0) ? "\u{001B}[2J\u{001B}[H" + single.stdout : single.stdout
                 if let streamWriter {
                     streamWriter(frame)
@@ -837,11 +861,45 @@ public struct PerchCLI: Sendable {
             return CLIResult(exitCode: 0, stdout: collected)
         }
 
-        return await renderStatusOnce(jsonOutput: jsonOutput, useColor: useColor)
+        return await renderStatusOnce(jsonOutput: jsonOutput, showAll: showAll, useColor: useColor)
+    }
+
+    static func resolveAutoSettleAfterSeconds(environment: [String: String]) -> TimeInterval {
+        if let raw = environment["PIXEL_PERCH_AUTO_SETTLE_SECONDS"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty,
+           let parsed = Double(raw),
+           parsed.isFinite,
+           parsed >= 0 {
+            return parsed
+        }
+        return SessionLifecycleState.defaultAutoSettleAfterSeconds
+    }
+
+    static func parseDurationSeconds(_ raw: String) -> TimeInterval? {
+        let bytes = Array(raw.utf8)
+        guard bytes.count >= 2, let unit = bytes.last else { return nil }
+        let digits = bytes.dropLast()
+        guard digits.allSatisfy({ $0 >= UInt8(ascii: "0") && $0 <= UInt8(ascii: "9") }),
+              let amountStr = String(bytes: digits, encoding: .utf8),
+              let amount = Int64(amountStr),
+              amount > 0 else {
+            return nil
+        }
+        let multiplier: Int64
+        switch unit {
+        case UInt8(ascii: "s"): multiplier = 1
+        case UInt8(ascii: "m"): multiplier = 60
+        case UInt8(ascii: "h"): multiplier = 3600
+        case UInt8(ascii: "d"): multiplier = 86_400
+        default: return nil
+        }
+        let maxSeconds: Int64 = 30 * 86_400
+        guard amount <= maxSeconds / multiplier else { return nil }
+        return TimeInterval(amount * multiplier)
     }
 
     private func buildCurrentSnapshot() async -> ShelfSnapshot {
-        let store = SessionStore()
+        let store = SessionStore(autoSettleAfterSeconds: Self.resolveAutoSettleAfterSeconds(environment: environment))
         _ = await journal.replay(into: store)
         if let discovered = try? discovery.scan() {
             await store.reconcile(discovered: discovered)
@@ -852,10 +910,23 @@ public struct PerchCLI: Sendable {
         for (sessionId, label) in journal.loadSessionLabels() {
             await store.setCustomLabel(sessionId: sessionId, label: label)
         }
-        return await store.snapshot()
+        let diskLifecycles = journal.loadSessionLifecycles()
+        for (sessionId, state) in diskLifecycles {
+            await store.setLifecycle(sessionId: sessionId, state: state)
+        }
+        let snapshot = await store.snapshot()
+        // Persist woke-up lifecycle transitions idempotently (never writes auto-settle).
+        for session in snapshot.sessions {
+            if let diskState = diskLifecycles[session.id], session.lifecycle != diskState {
+                journal.recordSessionLifecycle(sessionId: session.id, state: session.lifecycle)
+            } else if let diskState = diskLifecycles[session.launchId], session.lifecycle != diskState {
+                journal.recordSessionLifecycle(sessionId: session.launchId, state: session.lifecycle)
+            }
+        }
+        return snapshot
     }
 
-    private func renderStatusOnce(jsonOutput: Bool, useColor: Bool) async -> CLIResult {
+    private func renderStatusOnce(jsonOutput: Bool, showAll: Bool = false, useColor: Bool) async -> CLIResult {
         let snapshot = await buildCurrentSnapshot()
 
         if jsonOutput {
@@ -887,10 +958,22 @@ public struct PerchCLI: Sendable {
         lines.append(style("Pixel Perch — \(snapshot.sessions.count) live session\(snapshot.sessions.count == 1 ? "" : "s")\(alertBadge)", bold: true, color: useColor))
         lines.append("")
 
+        let displayed = showAll ? snapshot.listOrder : snapshot.listOrder.filter { !$0.isCollapsed }
         let now = Date()
         let shortIds = Self.uniqueShortSessionIds(for: snapshot.listOrder)
-        for (idx, s) in snapshot.listOrder.enumerated() {
+        for (idx, s) in displayed.enumerated() {
             let marker = s.needsAttention ? "[!]" : (s.hasUnreadUpdates ? "[•]" : "[ ]")
+            var lifecycleTags = ""
+            if s.lifecycle.pinned {
+                lifecycleTags += " [PIN]"
+            }
+            if showAll {
+                if s.lifecycleBucket == .snoozed {
+                    lifecycleTags += " [SNOOZED]"
+                } else if s.lifecycleBucket == .settled {
+                    lifecycleTags += " [SETTLED]"
+                }
+            }
             let host = s.terminalApp?.displayName ?? "Terminal"
             let tty = s.terminal.map { " · \($0)" } ?? ""
             let branch = s.gitBranch.map { " @\($0)" } ?? ""
@@ -898,11 +981,18 @@ public struct PerchCLI: Sendable {
             let elapsed = s.elapsedDurationString(at: now)
             let shortId = shortIds[s.id] ?? s.id
             let stateText = Self.humanStateLabel(s.state)
-            lines.append("  #\(idx + 1) \(marker) [\(s.characterId)] \(s.projectName)\(branch)\(pinned) (\(s.provider.displayName)) — \(s.digestSummary)")
+            lines.append("  #\(idx + 1) \(marker)\(lifecycleTags) [\(s.characterId)] \(s.projectName)\(branch)\(pinned) (\(s.provider.displayName)) — \(s.digestSummary)")
             lines.append("      id=\(shortId) · \(host)\(tty) · \(stateText) (\(elapsed)) · focus=\(s.focusAvailable ? "ready" : "unavailable")")
             if let collision = s.collisionWarning {
                 lines.append("      ⚠ Collision guard: isolate with `\(collision.recommendation)`")
             }
+        }
+
+        if !showAll && snapshot.collapsedCount > 0 {
+            if !displayed.isEmpty {
+                lines.append("")
+            }
+            lines.append("Collapsed: \(snapshot.settledCount) settled, \(snapshot.snoozedCount) snoozed (run `perch status --all` to show)")
         }
 
         return CLIResult(exitCode: 0, stdout: lines.joined(separator: "\n") + "\n")
@@ -988,8 +1078,9 @@ public struct PerchCLI: Sendable {
         }
 
         let snapshot = await buildCurrentSnapshot()
-        let attentionCandidates = snapshot.listOrder.filter(\.needsAttention)
-        let unreadReviewCandidates = snapshot.listOrder.filter {
+        let activeOrder = snapshot.listOrder.filter { !$0.isCollapsed }
+        let attentionCandidates = activeOrder.filter(\.needsAttention)
+        let unreadReviewCandidates = activeOrder.filter {
             !$0.needsAttention && $0.state == .readyForReview && $0.hasUnreadUpdates
         }
         let candidates = !attentionCandidates.isEmpty ? attentionCandidates : unreadReviewCandidates
@@ -1135,6 +1226,8 @@ public struct PerchCLI: Sendable {
     private func runInsights(args: [String], useColor: Bool) -> CLIResult {
         var jsonOutput = false
         var days: Int?
+        var includeUsage = false
+        var selectedWindow: UsageWindow?
         var i = 0
 
         while i < args.count {
@@ -1149,12 +1242,28 @@ public struct PerchCLI: Sendable {
                 }
                 days = parsed
                 i += 2
+            case "--usage":
+                includeUsage = true
+                i += 1
+            case "--window":
+                guard i + 1 < args.count, let parsed = UsageWindow(rawValue: args[i + 1]) else {
+                    return CLIResult(exitCode: 2, stderr: "perch insights: --window requires '24h' or '7d'.\n")
+                }
+                selectedWindow = parsed
+                i += 2
             case "-h", "--help":
                 return CLIResult(exitCode: 0, stdout: """
-                Usage: perch insights [--days N] [--json]
+                Usage: perch insights [--days N] [--usage] [--window 24h|7d] [--json]
 
                 Analyze local, privacy-safe hook telemetry to highlight approval wait times,
                 test/build thrash loops, unverified edits, and concurrent utilization.
+
+                Options:
+                  --days N           Limit workflow insights to the last N days
+                  --usage            Opt in to local-only usage & quota headroom readout (zero-network)
+                  --window 24h|7d    Select usage readout window (requires --usage; default: 24h)
+                  --json             Emit machine-readable JSON
+                  -h, --help         Show this help message
 
                 """)
             default:
@@ -1162,22 +1271,40 @@ public struct PerchCLI: Sendable {
             }
         }
 
-        let since = days.map { Date().addingTimeInterval(-Double($0) * 86400.0) }
+        if selectedWindow != nil && !includeUsage {
+            return CLIResult(exitCode: 2, stderr: "perch insights: --window requires --usage (opt-in).\n")
+        }
+
+        let now = Date()
+        let since = days.map { now.addingTimeInterval(-Double($0) * 86400.0) }
         let events = journal.loadEvents()
-        let report = WorkflowInsightsAnalyzer.analyze(events: events, since: since, windowDays: days)
+        let baseReport = WorkflowInsightsAnalyzer.analyze(events: events, since: since, windowDays: days)
+
+        let usageReport: UsageQuotaReport? = includeUsage
+            ? UsageQuotaAnalyzer.analyze(events: events, now: now, config: UsageQuotaConfig(enabled: true))
+            : nil
+        let report = includeUsage ? baseReport.withUsage(usageReport) : baseReport
 
         if jsonOutput {
             return CLIResult(exitCode: 0, stdout: encodeJSON(report) + "\n")
         }
 
         if report.totalEvents == 0 {
-            return CLIResult(exitCode: 0, stdout: """
+            let emptyHeader = """
             Pixel Perch Insights — No events recorded yet
 
             Connect an agent (`perch connect`) and start a session to measure approval wait times,
             test-loop hot spots, and verification rates locally without storing any prompts.
-
-            """)
+            """
+            if let usageReport {
+                let usageLines = formatUsageQuotaLines(
+                    report: usageReport,
+                    window: selectedWindow ?? .hours24,
+                    useColor: useColor
+                )
+                return CLIResult(exitCode: 0, stdout: emptyHeader + "\n\n" + usageLines.joined(separator: "\n") + "\n")
+            }
+            return CLIResult(exitCode: 0, stdout: emptyHeader + "\n\n")
         }
 
         var lines: [String] = []
@@ -1213,6 +1340,366 @@ public struct PerchCLI: Sendable {
             lines.append("  • \(rec)")
         }
 
+        if let usageReport {
+            lines.append("")
+            lines.append(contentsOf: formatUsageQuotaLines(
+                report: usageReport,
+                window: selectedWindow ?? .hours24,
+                useColor: useColor
+            ))
+        }
+
+        return CLIResult(exitCode: 0, stdout: lines.joined(separator: "\n") + "\n")
+    }
+
+    private func formatUsageQuotaLines(
+        report: UsageQuotaReport,
+        window: UsageWindow,
+        useColor: Bool
+    ) -> [String] {
+        let active = report.rollup(for: window)
+        var lines: [String] = []
+        lines.append(style("Local Usage & Quota Headroom (\(window.rawValue) · Zero-Network):", bold: true, color: useColor))
+        lines.append("  Status:            \(active.warningLevel.rawValue.uppercased()) — \(report.statusMessage)")
+        lines.append("  Active burn:       \(formatSeconds(active.activeBurnSeconds)) · Wait: \(formatSeconds(active.totalWaitSeconds)) (approval \(formatSeconds(active.approvalWaitSeconds)), rate-limit \(formatSeconds(active.rateLimitWaitSeconds)))")
+        lines.append("  24h / 7d summary:  24h burn \(formatSeconds(report.last24h.activeBurnSeconds)) / wait \(formatSeconds(report.last24h.totalWaitSeconds)) · 7d burn \(formatSeconds(report.last7d.activeBurnSeconds)) / wait \(formatSeconds(report.last7d.totalWaitSeconds))")
+
+        if active.hasReportedTokenData {
+            let inStr = active.totalInputTokens.map { "\($0)" } ?? "—"
+            let outStr = active.totalOutputTokens.map { "\($0)" } ?? "—"
+            let cacheStr = active.totalCacheReadTokens.map { "\($0)" } ?? "—"
+            lines.append("  Reported tokens:   in \(inStr) / out \(outStr) / cache \(cacheStr)")
+        } else {
+            lines.append("  Reported tokens:   unavailable — not reported by local hooks")
+        }
+
+        let quotaStr: String
+        if let latest = active.latestQuotaPercentRemaining {
+            let lowNote = active.lowestQuotaPercentRemaining.map { " (lowest \(String(format: "%.1f", $0))%)" } ?? ""
+            quotaStr = "\(String(format: "%.1f", latest))% remaining\(lowNote)"
+        } else {
+            quotaStr = "unavailable"
+        }
+        lines.append("  Rate limits/quota: \(plural(active.totalRateLimitHits, "rate-limit hit")) · quota \(quotaStr)")
+
+        if !active.byProvider.isEmpty {
+            lines.append("  By Provider:")
+            for p in active.byProvider {
+                let tokenNote = p.totalReportedTokens.map { ", \($0) tok" } ?? ""
+                let quotaNote = p.latestQuotaPercentRemaining.map { ", \(String(format: "%.0f", $0))% left" } ?? ""
+                lines.append("    • \(p.provider.displayName) [\(p.warningLevel.rawValue.uppercased())]: burn \(formatSeconds(p.activeBurnSeconds)), wait \(formatSeconds(p.totalWaitSeconds)), \(plural(p.rateLimitHits, "rate limit"))\(tokenNote)\(quotaNote)")
+            }
+        }
+
+        if !active.bySession.isEmpty {
+            lines.append("  Top Sessions:")
+            for s in active.bySession.prefix(5) {
+                lines.append("    • \(s.projectName) (\(s.provider.displayName)): burn \(formatSeconds(s.activeBurnSeconds)), wait \(formatSeconds(s.totalWaitSeconds)), \(plural(s.eventCount, "event"))")
+            }
+        }
+
+        return lines
+    }
+
+    // MARK: - worktree
+
+    private func runWorktree(args: [String], useColor: Bool) -> CLIResult {
+        guard let subcommand = args.first else {
+            return CLIResult(
+                exitCode: 2,
+                stderr: "perch worktree: missing subcommand (expected inspect, promote, or prune-merged).\nRun `perch worktree --help`.\n"
+            )
+        }
+
+        switch subcommand {
+        case "-h", "--help":
+            return CLIResult(exitCode: 0, stdout: """
+            Usage:
+              perch worktree inspect [path] [--branch <name>] [--dest <path>] [--json]
+              perch worktree promote [path] [--branch <name>] [--dest <path>] [--json]
+              perch worktree prune-merged [path] [--base <branch>] [--dry-run | --apply] [--json]
+
+            Safely inspect a Git checkout, promote a clean repo to an isolated sibling worktree,
+            or prune merged clean worktrees (dry-run by default; never force-deletes or deletes branches).
+
+            """)
+        case "inspect":
+            return runWorktreeInspect(args: Array(args.dropFirst()), useColor: useColor)
+        case "promote":
+            return runWorktreePromote(args: Array(args.dropFirst()), useColor: useColor)
+        case "prune-merged":
+            return runWorktreePruneMerged(args: Array(args.dropFirst()), useColor: useColor)
+        default:
+            return CLIResult(
+                exitCode: 2,
+                stderr: "perch worktree: unknown subcommand '\(subcommand)'. Expected inspect, promote, or prune-merged.\n"
+            )
+        }
+    }
+
+    private func runWorktreeInspect(args: [String], useColor: Bool) -> CLIResult {
+        var jsonOutput = false
+        var explicitBranch: String?
+        var explicitDest: String?
+        var targetPath: String?
+        var i = 0
+
+        while i < args.count {
+            let arg = args[i]
+            switch arg {
+            case "--json":
+                jsonOutput = true
+                i += 1
+            case "--branch":
+                guard i + 1 < args.count else {
+                    return CLIResult(exitCode: 2, stderr: "perch worktree inspect: missing value for --branch.\n")
+                }
+                explicitBranch = args[i + 1]
+                i += 2
+            case "--dest":
+                guard i + 1 < args.count else {
+                    return CLIResult(exitCode: 2, stderr: "perch worktree inspect: missing value for --dest.\n")
+                }
+                explicitDest = args[i + 1]
+                i += 2
+            case "-h", "--help":
+                return CLIResult(exitCode: 0, stdout: """
+                Usage: perch worktree inspect [path] [--branch <name>] [--dest <path>] [--json]
+
+                Inspect Git checkout cleanliness, HEAD state, and deterministic sibling worktree proposal.
+
+                """)
+            default:
+                if arg.hasPrefix("-") {
+                    return CLIResult(exitCode: 2, stderr: "perch worktree inspect: unknown option '\(arg)'.\n")
+                }
+                guard targetPath == nil else {
+                    return CLIResult(exitCode: 2, stderr: "perch worktree inspect: unexpected extra argument '\(arg)'.\n")
+                }
+                targetPath = arg
+                i += 1
+            }
+        }
+
+        let resolvedPath = targetPath ?? FileManager.default.currentDirectoryPath
+        let inspection = worktreeManager.inspect(
+            path: resolvedPath,
+            explicitBranch: explicitBranch,
+            explicitDestinationPath: explicitDest
+        )
+
+        let exitCode: Int32 = (inspection.refusalReason == .notAGitRepository) ? 2 : 0
+        if jsonOutput {
+            return CLIResult(exitCode: exitCode, stdout: encodeJSON(inspection) + "\n")
+        }
+
+        if inspection.refusalReason == .notAGitRepository {
+            return CLIResult(
+                exitCode: 2,
+                stderr: "perch worktree inspect: \(inspection.refusalDetail ?? "not a Git repository.")\n"
+            )
+        }
+
+        var lines: [String] = []
+        lines.append(style("Git Worktree Inspection", bold: true, color: useColor))
+        lines.append("  Repo root:       \(inspection.repoRoot)")
+        lines.append("  Current branch:  \(inspection.currentBranch ?? (inspection.isUnbornHead ? "(unborn HEAD)" : "(detached HEAD)"))")
+        lines.append("  Working tree:    \(inspection.isDirty ? "dirty" : "clean")")
+        lines.append("  Can promote:     \(inspection.canPromote ? "yes" : "no")")
+        if !inspection.proposedBranch.isEmpty {
+            lines.append("  Proposed branch: \(inspection.proposedBranch)\(inspection.branchCollision ? " (collision)" : "")")
+        }
+        if !inspection.proposedPath.isEmpty {
+            lines.append("  Proposed path:   \(inspection.proposedPath)\(inspection.pathCollision ? " (collision)" : "")")
+        }
+        if let reason = inspection.refusalReason {
+            lines.append("  Refusal:         \(reason.rawValue) — \(inspection.refusalDetail ?? "")")
+        }
+        return CLIResult(exitCode: 0, stdout: lines.joined(separator: "\n") + "\n")
+    }
+
+    private func runWorktreePromote(args: [String], useColor: Bool) -> CLIResult {
+        var jsonOutput = false
+        var explicitBranch: String?
+        var explicitDest: String?
+        var targetPath: String?
+        var i = 0
+
+        while i < args.count {
+            let arg = args[i]
+            switch arg {
+            case "--json":
+                jsonOutput = true
+                i += 1
+            case "--branch":
+                guard i + 1 < args.count else {
+                    return CLIResult(exitCode: 2, stderr: "perch worktree promote: missing value for --branch.\n")
+                }
+                explicitBranch = args[i + 1]
+                i += 2
+            case "--dest":
+                guard i + 1 < args.count else {
+                    return CLIResult(exitCode: 2, stderr: "perch worktree promote: missing value for --dest.\n")
+                }
+                explicitDest = args[i + 1]
+                i += 2
+            case "-h", "--help":
+                return CLIResult(exitCode: 0, stdout: """
+                Usage: perch worktree promote [path] [--branch <name>] [--dest <path>] [--json]
+
+                Create an isolated sibling worktree from a clean Git checkout.
+                Refuses dirty working trees, detached/unborn HEAD, invalid names/paths, and collisions.
+
+                """)
+            default:
+                if arg.hasPrefix("-") {
+                    return CLIResult(exitCode: 2, stderr: "perch worktree promote: unknown option '\(arg)'.\n")
+                }
+                guard targetPath == nil else {
+                    return CLIResult(exitCode: 2, stderr: "perch worktree promote: unexpected extra argument '\(arg)'.\n")
+                }
+                targetPath = arg
+                i += 1
+            }
+        }
+
+        let resolvedPath = targetPath ?? FileManager.default.currentDirectoryPath
+        let result = worktreeManager.promote(
+            path: resolvedPath,
+            explicitBranch: explicitBranch,
+            explicitDestinationPath: explicitDest
+        )
+
+        let exitCode: Int32
+        if result.succeeded {
+            exitCode = 0
+        } else if result.refusalReason == .gitCommandFailed {
+            exitCode = 1
+        } else {
+            exitCode = 2
+        }
+
+        if jsonOutput {
+            return CLIResult(exitCode: exitCode, stdout: encodeJSON(result) + "\n")
+        }
+
+        if !result.succeeded {
+            let codeTag = result.refusalReason.map { "[\($0.rawValue)] " } ?? ""
+            return CLIResult(exitCode: exitCode, stderr: "perch worktree promote: \(codeTag)\(result.message)\n")
+        }
+
+        var lines: [String] = []
+        lines.append(style("Worktree Promoted", bold: true, color: useColor))
+        if let branch = result.createdBranch {
+            lines.append("  Branch: \(branch)")
+        }
+        if let createdPath = result.createdPath {
+            lines.append("  Path:   \(createdPath)")
+        }
+        return CLIResult(exitCode: 0, stdout: lines.joined(separator: "\n") + "\n")
+    }
+
+    private func runWorktreePruneMerged(args: [String], useColor: Bool) -> CLIResult {
+        var jsonOutput = false
+        var baseBranch: String?
+        var sawDryRun = false
+        var sawApply = false
+        var targetPath: String?
+        var i = 0
+
+        while i < args.count {
+            let arg = args[i]
+            switch arg {
+            case "--json":
+                jsonOutput = true
+                i += 1
+            case "--base":
+                guard i + 1 < args.count else {
+                    return CLIResult(exitCode: 2, stderr: "perch worktree prune-merged: missing value for --base.\n")
+                }
+                baseBranch = args[i + 1]
+                i += 2
+            case "--dry-run":
+                sawDryRun = true
+                i += 1
+            case "--apply":
+                sawApply = true
+                i += 1
+            case "-h", "--help":
+                return CLIResult(exitCode: 0, stdout: """
+                Usage: perch worktree prune-merged [path] [--base <branch>] [--dry-run | --apply] [--json]
+
+                List or remove clean non-main worktrees whose branch is merged into the base branch.
+                Runs in safe --dry-run mode by default. Pass --apply to remove eligible worktrees.
+                Never force-deletes dirty worktrees and never deletes Git branches.
+
+                """)
+            default:
+                if arg.hasPrefix("-") {
+                    return CLIResult(exitCode: 2, stderr: "perch worktree prune-merged: unknown option '\(arg)'.\n")
+                }
+                guard targetPath == nil else {
+                    return CLIResult(exitCode: 2, stderr: "perch worktree prune-merged: unexpected extra argument '\(arg)'.\n")
+                }
+                targetPath = arg
+                i += 1
+            }
+        }
+
+        if sawDryRun && sawApply {
+            return CLIResult(exitCode: 2, stderr: "perch worktree prune-merged: cannot combine --dry-run and --apply.\n")
+        }
+
+        let dryRun = !sawApply
+        let resolvedPath = targetPath ?? FileManager.default.currentDirectoryPath
+        let result = worktreeManager.pruneMerged(
+            path: resolvedPath,
+            baseBranch: baseBranch,
+            dryRun: dryRun
+        )
+
+        let exitCode: Int32
+        if result.succeeded {
+            exitCode = 0
+        } else if result.refusalReason == .gitCommandFailed {
+            exitCode = 1
+        } else {
+            exitCode = 2
+        }
+
+        if jsonOutput {
+            return CLIResult(exitCode: exitCode, stdout: encodeJSON(result) + "\n")
+        }
+
+        if !result.succeeded {
+            let codeTag = result.refusalReason.map { "[\($0.rawValue)] " } ?? ""
+            return CLIResult(exitCode: exitCode, stderr: "perch worktree prune-merged: \(codeTag)\(result.message)\n")
+        }
+
+        var lines: [String] = []
+        let header = dryRun ? "Merged Worktree Cleanup (Dry Run)" : "Merged Worktree Cleanup (Applied)"
+        lines.append(style(header, bold: true, color: useColor))
+
+        let removedSet = Set(result.removedPaths)
+        for c in result.candidates {
+            let branchLabel = c.branch ?? "(detached)"
+            if removedSet.contains(c.path) {
+                lines.append("  [REMOVED]  \(c.path) (\(branchLabel))")
+            } else if c.eligibleForPrune {
+                lines.append("  [ELIGIBLE] \(c.path) (\(branchLabel)) — merged into \(c.baseBranch), clean")
+            } else {
+                let reasonTag = c.refusalReason?.rawValue ?? "skipped"
+                lines.append("  [SKIP]     \(c.path) (\(branchLabel)) — \(reasonTag): \(c.refusalDetail ?? "")")
+            }
+        }
+
+        let eligibleCount = result.candidates.filter(\.eligibleForPrune).count
+        lines.append("")
+        if dryRun && eligibleCount > 0 {
+            lines.append("Run with --apply to remove \(eligibleCount) merged clean worktree(s).")
+        } else {
+            lines.append(result.message)
+        }
         return CLIResult(exitCode: 0, stdout: lines.joined(separator: "\n") + "\n")
     }
 
@@ -1645,6 +2132,247 @@ public struct PerchCLI: Sendable {
         return CLIResult(exitCode: 0, stdout: "Cleared label on [\(target.characterId)] \(target.projectName).\n")
     }
 
+    // MARK: - Session lifecycle (pin / unpin / snooze / settle / unsettle / exempt)
+
+    private struct LifecycleResultJSON: Codable, Sendable {
+        let sessionId: String
+        let character: String
+        let projectName: String
+        let lifecycle: SessionLifecycleState
+    }
+
+    private enum LifecycleTargetResolution {
+        case target(SessionSnapshot)
+        case error(CLIResult)
+    }
+
+    private func resolveLifecycleTarget(
+        command: String,
+        selector: String?,
+        in snapshot: ShelfSnapshot
+    ) -> LifecycleTargetResolution {
+        let allSessions = snapshot.listOrder
+        if let selector, !selector.isEmpty {
+            let matches = matchingSessions(for: selector, in: allSessions)
+            guard !matches.isEmpty else {
+                return .error(CLIResult(exitCode: 1, stderr: "perch \(command): no live session matched '\(selector)'.\n"))
+            }
+            guard matches.count == 1 else {
+                return .error(CLIResult(exitCode: 1, stderr: "perch \(command): \(matches.count) live sessions matched '\(selector)'. Pass a specific #index, session ID, or TTY path.\n"))
+            }
+            return .target(matches[0])
+        }
+        if allSessions.count == 1 {
+            return .target(allSessions[0])
+        }
+        if allSessions.isEmpty {
+            return .error(CLIResult(exitCode: 1, stderr: "perch \(command): no live sessions active.\n"))
+        }
+        return .error(CLIResult(exitCode: 2, stderr: "perch \(command): \(allSessions.count) live sessions active. Specify a #index, session ID, TTY, project, branch, label, or character.\n"))
+    }
+
+    private func runPin(args: [String], pinned: Bool) async -> CLIResult {
+        let cmd = pinned ? "pin" : "unpin"
+        var jsonOutput = false
+        var positional: [String] = []
+
+        for arg in args {
+            switch arg {
+            case "--json": jsonOutput = true
+            case "-h", "--help":
+                return CLIResult(exitCode: 0, stdout: "Usage: perch \(cmd) [<selector>] [--json]\n")
+            default:
+                if arg.hasPrefix("-") {
+                    return CLIResult(exitCode: 2, stderr: "perch \(cmd): unknown option '\(arg)'.\n")
+                }
+                positional.append(arg)
+            }
+        }
+        guard positional.count <= 1 else {
+            return CLIResult(exitCode: 2, stderr: "perch \(cmd): expected at most one session selector.\n")
+        }
+
+        let snapshot = await buildCurrentSnapshot()
+        let target: SessionSnapshot
+        switch resolveLifecycleTarget(command: cmd, selector: positional.first, in: snapshot) {
+        case let .target(found): target = found
+        case let .error(err): return err
+        }
+
+        var next = target.lifecycle
+        let now = Date()
+        if pinned {
+            next.pinned = true
+            next.snoozedUntil = nil
+            next.settledAt = nil
+        } else {
+            next.pinned = false
+        }
+        next.updatedAt = now
+        journal.recordSessionLifecycle(sessionId: target.id, state: next)
+
+        if jsonOutput {
+            return CLIResult(exitCode: 0, stdout: encodeJSON(LifecycleResultJSON(
+                sessionId: target.id, character: target.characterId, projectName: target.projectName, lifecycle: next
+            )) + "\n")
+        }
+        let verb = pinned ? "Pinned" : "Unpinned"
+        return CLIResult(exitCode: 0, stdout: "\(verb) [\(target.characterId)] \(target.projectName).\n")
+    }
+
+    private func runSnooze(args: [String]) async -> CLIResult {
+        var jsonOutput = false
+        var positional: [String] = []
+
+        for arg in args {
+            switch arg {
+            case "--json": jsonOutput = true
+            case "-h", "--help":
+                return CLIResult(exitCode: 0, stdout: "Usage: perch snooze [<selector>] <duration> [--json]\n\nDuration format: positive integer followed by s, m, h, or d (max 30d).\n")
+            default:
+                if arg.hasPrefix("-") {
+                    return CLIResult(exitCode: 2, stderr: "perch snooze: invalid duration or unknown option '\(arg)'.\n")
+                }
+                positional.append(arg)
+            }
+        }
+
+        let selector: String?
+        let rawDuration: String
+        if positional.count == 1 {
+            selector = nil
+            rawDuration = positional[0]
+        } else if positional.count == 2 {
+            selector = positional[0]
+            rawDuration = positional[1]
+        } else {
+            return CLIResult(exitCode: 2, stderr: "perch snooze: usage `perch snooze [<selector>] <duration> [--json]`.\n")
+        }
+
+        guard let durationSeconds = Self.parseDurationSeconds(rawDuration) else {
+            return CLIResult(exitCode: 2, stderr: "perch snooze: invalid duration '\(rawDuration)'. Use ^\\d+[smhd]$ (> 0, max 30d).\n")
+        }
+
+        let snapshot = await buildCurrentSnapshot()
+        let target: SessionSnapshot
+        switch resolveLifecycleTarget(command: "snooze", selector: selector, in: snapshot) {
+        case let .target(found): target = found
+        case let .error(err): return err
+        }
+
+        let now = Date()
+        var next = target.lifecycle
+        next.pinned = false
+        next.settledAt = nil
+        next.snoozedUntil = now.addingTimeInterval(durationSeconds)
+        next.updatedAt = now
+        journal.recordSessionLifecycle(sessionId: target.id, state: next)
+
+        if jsonOutput {
+            return CLIResult(exitCode: 0, stdout: encodeJSON(LifecycleResultJSON(
+                sessionId: target.id, character: target.characterId, projectName: target.projectName, lifecycle: next
+            )) + "\n")
+        }
+        return CLIResult(exitCode: 0, stdout: "Snoozed [\(target.characterId)] \(target.projectName) for \(rawDuration).\n")
+    }
+
+    private func runSettle(args: [String], settled: Bool) async -> CLIResult {
+        let cmd = settled ? "settle" : "unsettle"
+        var jsonOutput = false
+        var positional: [String] = []
+
+        for arg in args {
+            switch arg {
+            case "--json": jsonOutput = true
+            case "-h", "--help":
+                return CLIResult(exitCode: 0, stdout: "Usage: perch \(cmd) [<selector>] [--json]\n")
+            default:
+                if arg.hasPrefix("-") {
+                    return CLIResult(exitCode: 2, stderr: "perch \(cmd): unknown option '\(arg)'.\n")
+                }
+                positional.append(arg)
+            }
+        }
+        guard positional.count <= 1 else {
+            return CLIResult(exitCode: 2, stderr: "perch \(cmd): expected at most one session selector.\n")
+        }
+
+        let snapshot = await buildCurrentSnapshot()
+        let target: SessionSnapshot
+        switch resolveLifecycleTarget(command: cmd, selector: positional.first, in: snapshot) {
+        case let .target(found): target = found
+        case let .error(err): return err
+        }
+
+        let now = Date()
+        var next = target.lifecycle
+        if settled {
+            next.pinned = false
+            next.snoozedUntil = nil
+            next.settledAt = now
+        } else {
+            next.settledAt = nil
+            next.snoozedUntil = nil
+        }
+        next.updatedAt = now
+        journal.recordSessionLifecycle(sessionId: target.id, state: next)
+
+        let warningStderr = (settled && target.needsAttention)
+            ? "perch settle: note — [\(target.characterId)] \(target.projectName) needs attention and stays visible until alerts clear.\n"
+            : ""
+        if jsonOutput {
+            return CLIResult(exitCode: 0, stdout: encodeJSON(LifecycleResultJSON(
+                sessionId: target.id, character: target.characterId, projectName: target.projectName, lifecycle: next
+            )) + "\n", stderr: warningStderr)
+        }
+        let verb = settled ? "Settled" : "Unsettled"
+        return CLIResult(exitCode: 0, stdout: "\(verb) [\(target.characterId)] \(target.projectName).\n", stderr: warningStderr)
+    }
+
+    private func runExempt(args: [String]) async -> CLIResult {
+        var jsonOutput = false
+        var turnOff = false
+        var positional: [String] = []
+
+        for arg in args {
+            switch arg {
+            case "--json": jsonOutput = true
+            case "--off": turnOff = true
+            case "-h", "--help":
+                return CLIResult(exitCode: 0, stdout: "Usage: perch exempt [<selector>] [--off] [--json]\n")
+            default:
+                if arg.hasPrefix("-") {
+                    return CLIResult(exitCode: 2, stderr: "perch exempt: unknown option '\(arg)'.\n")
+                }
+                positional.append(arg)
+            }
+        }
+        guard positional.count <= 1 else {
+            return CLIResult(exitCode: 2, stderr: "perch exempt: expected at most one session selector.\n")
+        }
+
+        let snapshot = await buildCurrentSnapshot()
+        let target: SessionSnapshot
+        switch resolveLifecycleTarget(command: "exempt", selector: positional.first, in: snapshot) {
+        case let .target(found): target = found
+        case let .error(err): return err
+        }
+
+        let now = Date()
+        var next = target.lifecycle
+        next.autoSettleExempt = !turnOff
+        next.updatedAt = now
+        journal.recordSessionLifecycle(sessionId: target.id, state: next)
+
+        if jsonOutput {
+            return CLIResult(exitCode: 0, stdout: encodeJSON(LifecycleResultJSON(
+                sessionId: target.id, character: target.characterId, projectName: target.projectName, lifecycle: next
+            )) + "\n")
+        }
+        let detail = turnOff ? "no longer exempt from auto-settle" : "exempt from auto-settle"
+        return CLIResult(exitCode: 0, stdout: "[\(target.characterId)] \(target.projectName) is \(detail).\n")
+    }
+
     // MARK: - Formatting & Copy
 
     private func helpText() -> String {
@@ -1655,10 +2383,17 @@ public struct PerchCLI: Sendable {
 
         Commands:
           discover    Scan live Claude Code, Codex CLI, and Antigravity sessions
-          status      Show active sessions, timers, pending approvals, loop alerts, and collisions
-          next        Jump directly to the highest-priority session needing you
+          status      Show active sessions, timers, pending approvals, loop alerts, and collisions (--all)
+          next        Jump directly to the highest-priority non-collapsed session needing you
           label       Pin or clear a local task note (max 60 chars) on a live session
-          insights    Analyze local approval wait times, thrash loops, and verification rates
+          pin         Pin a session above normal active work
+          unpin       Remove pin from a session
+          snooze      Temporarily collapse a session (e.g. `perch snooze 30m`, max 30d)
+          settle      Collapse a finished session without closing it
+          unsettle    Resurface a settled or snoozed session immediately
+          exempt      Exempt a session from auto-settle (--off to re-enable)
+          insights    Analyze local approval wait times, thrash loops, verification, and opt-in --usage
+          worktree    Safely inspect, promote, or prune merged Git worktrees (--dry-run default)
           handoff     Build a privacy-safe brief to continue work in another agent/worktree
           focus       Jump to a verified terminal tab, tmux pane, or IDE window (never guesses)
           connect     Safely install user-scope hooks (--verify-before-stop, --chain for Codex)

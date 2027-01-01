@@ -80,6 +80,62 @@ public enum SessionEventKind: String, Codable, Equatable, Hashable, Sendable {
     case connectionLost = "connection-lost"
 }
 
+/// Strictly numeric/boolean usage and rate-limit metadata reported by local hooks.
+/// Never stores prompts, credentials, model responses, or billing/account identifiers.
+public struct SessionUsageMetrics: Codable, Equatable, Hashable, Sendable {
+    public let inputTokens: Int?
+    public let outputTokens: Int?
+    public let cacheReadTokens: Int?
+    public let rateLimitHit: Bool?
+    public let rateLimitWaitSeconds: Double?
+    public let quotaPercentRemaining: Double?
+
+    public init(
+        inputTokens: Int? = nil,
+        outputTokens: Int? = nil,
+        cacheReadTokens: Int? = nil,
+        rateLimitHit: Bool? = nil,
+        rateLimitWaitSeconds: Double? = nil,
+        quotaPercentRemaining: Double? = nil
+    ) {
+        self.inputTokens = inputTokens.flatMap { $0 >= 0 ? $0 : nil }
+        self.outputTokens = outputTokens.flatMap { $0 >= 0 ? $0 : nil }
+        self.cacheReadTokens = cacheReadTokens.flatMap { $0 >= 0 ? $0 : nil }
+        self.rateLimitHit = rateLimitHit
+        self.rateLimitWaitSeconds = rateLimitWaitSeconds.flatMap {
+            ($0.isFinite && $0 >= 0) ? min($0, 3600.0 * 4) : nil
+        }
+        self.quotaPercentRemaining = quotaPercentRemaining.flatMap {
+            ($0.isFinite && $0 >= 0.0 && $0 <= 100.0) ? $0 : nil
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case inputTokens, outputTokens, cacheReadTokens
+        case rateLimitHit, rateLimitWaitSeconds, quotaPercentRemaining
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            inputTokens: try c.decodeIfPresent(Int.self, forKey: .inputTokens),
+            outputTokens: try c.decodeIfPresent(Int.self, forKey: .outputTokens),
+            cacheReadTokens: try c.decodeIfPresent(Int.self, forKey: .cacheReadTokens),
+            rateLimitHit: try c.decodeIfPresent(Bool.self, forKey: .rateLimitHit),
+            rateLimitWaitSeconds: try c.decodeIfPresent(Double.self, forKey: .rateLimitWaitSeconds),
+            quotaPercentRemaining: try c.decodeIfPresent(Double.self, forKey: .quotaPercentRemaining)
+        )
+    }
+
+    public var hasTokenData: Bool {
+        inputTokens != nil || outputTokens != nil || cacheReadTokens != nil
+    }
+
+    public var hasAnySignal: Bool {
+        hasTokenData || rateLimitHit == true || rateLimitWaitSeconds != nil || quotaPercentRemaining != nil
+    }
+}
+
 /// Versioned, allowlisted event sent by a hook helper or agent adapter into `SessionStore`.
 public struct SessionEvent: Codable, Equatable, Hashable, Sendable {
     public static let currentSchemaVersion = 1
@@ -107,6 +163,7 @@ public struct SessionEvent: Codable, Equatable, Hashable, Sendable {
     public let requestUnmatched: Bool
     public let verifiedOutcome: VerifiedOutcome?
     public let editedFileCount: Int?
+    public let usage: SessionUsageMetrics?
 
     public init(
         schemaVersion: Int = SessionEvent.currentSchemaVersion,
@@ -131,7 +188,8 @@ public struct SessionEvent: Codable, Equatable, Hashable, Sendable {
         requestLabel: String? = nil,
         requestUnmatched: Bool = false,
         verifiedOutcome: VerifiedOutcome? = nil,
-        editedFileCount: Int? = nil
+        editedFileCount: Int? = nil,
+        usage: SessionUsageMetrics? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.eventId = eventId
@@ -156,6 +214,43 @@ public struct SessionEvent: Codable, Equatable, Hashable, Sendable {
         self.requestUnmatched = requestUnmatched
         self.verifiedOutcome = verifiedOutcome
         self.editedFileCount = editedFileCount
+        self.usage = usage
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, eventId, provider, sessionId, launchId, kind, timestamp
+        case process, terminal, terminalApp, workingDirectory, projectName
+        case gitBranch, gitCheckoutRoot, turnId, toolId, subagentId
+        case activityHint, requestId, requestLabel, requestUnmatched
+        case verifiedOutcome, editedFileCount, usage
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try c.decode(Int.self, forKey: .schemaVersion)
+        eventId = try c.decodeIfPresent(String.self, forKey: .eventId)
+        provider = try c.decode(SessionCandidate.Agent.self, forKey: .provider)
+        sessionId = try c.decode(String.self, forKey: .sessionId)
+        launchId = try c.decode(String.self, forKey: .launchId)
+        kind = try c.decode(SessionEventKind.self, forKey: .kind)
+        timestamp = try c.decode(Date.self, forKey: .timestamp)
+        process = try c.decodeIfPresent(SessionCandidate.ProcessIdentity.self, forKey: .process)
+        terminal = try c.decodeIfPresent(String.self, forKey: .terminal)
+        terminalApp = try c.decodeIfPresent(SessionCandidate.TerminalApp.self, forKey: .terminalApp)
+        workingDirectory = try c.decodeIfPresent(String.self, forKey: .workingDirectory)
+        projectName = try c.decodeIfPresent(String.self, forKey: .projectName)
+        gitBranch = try c.decodeIfPresent(String.self, forKey: .gitBranch)
+        gitCheckoutRoot = try c.decodeIfPresent(String.self, forKey: .gitCheckoutRoot)
+        turnId = try c.decodeIfPresent(String.self, forKey: .turnId)
+        toolId = try c.decodeIfPresent(String.self, forKey: .toolId)
+        subagentId = try c.decodeIfPresent(String.self, forKey: .subagentId)
+        activityHint = try c.decodeIfPresent(ActivityHint.self, forKey: .activityHint)
+        requestId = try c.decodeIfPresent(String.self, forKey: .requestId)
+        requestLabel = try c.decodeIfPresent(String.self, forKey: .requestLabel)
+        requestUnmatched = try c.decodeIfPresent(Bool.self, forKey: .requestUnmatched) ?? false
+        verifiedOutcome = try c.decodeIfPresent(VerifiedOutcome.self, forKey: .verifiedOutcome)
+        editedFileCount = try c.decodeIfPresent(Int.self, forKey: .editedFileCount)
+        usage = try c.decodeIfPresent(SessionUsageMetrics.self, forKey: .usage)
     }
 
     public func withEventId(_ newEventId: String) -> SessionEvent {
@@ -182,7 +277,8 @@ public struct SessionEvent: Codable, Equatable, Hashable, Sendable {
             requestLabel: requestLabel,
             requestUnmatched: requestUnmatched,
             verifiedOutcome: verifiedOutcome,
-            editedFileCount: editedFileCount
+            editedFileCount: editedFileCount,
+            usage: usage
         )
     }
 }
@@ -278,6 +374,152 @@ public enum CharacterAnimationState: String, Codable, Equatable, Hashable, Senda
     case sleeping
 }
 
+/// Reversible, local-only inbox lifecycle metadata for a session.
+/// Stored in `session-lifecycle.json` (`0600`) — never modifies `events.jsonl`.
+public struct SessionLifecycleState: Codable, Equatable, Hashable, Sendable {
+    public static let `default` = SessionLifecycleState()
+    public static let defaultAutoSettleAfterSeconds: TimeInterval = 3 * 24 * 3600 // 72 hours
+
+    public var pinned: Bool
+    public var snoozedUntil: Date?
+    public var settledAt: Date?
+    public var autoSettleExempt: Bool
+    /// Timestamp of the last explicit user lifecycle mutation (used to distinguish
+    /// pre-existing historical events on replay from new activity after a snooze/settle).
+    public var updatedAt: Date?
+
+    public init(
+        pinned: Bool = false,
+        snoozedUntil: Date? = nil,
+        settledAt: Date? = nil,
+        autoSettleExempt: Bool = false,
+        updatedAt: Date? = nil
+    ) {
+        self.pinned = pinned
+        self.snoozedUntil = snoozedUntil
+        self.settledAt = settledAt
+        self.autoSettleExempt = autoSettleExempt
+        self.updatedAt = updatedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case pinned, snoozedUntil, settledAt, autoSettleExempt, updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        pinned = try c.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
+        snoozedUntil = try c.decodeIfPresent(Date.self, forKey: .snoozedUntil)
+        settledAt = try c.decodeIfPresent(Date.self, forKey: .settledAt)
+        autoSettleExempt = try c.decodeIfPresent(Bool.self, forKey: .autoSettleExempt) ?? false
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt)
+    }
+
+    public func isSnoozed(now: Date = Date()) -> Bool {
+        guard let snoozedUntil else { return false }
+        return snoozedUntil > now
+    }
+
+    public var isSettled: Bool { settledAt != nil }
+
+    /// Default records carry no user preference and may be omitted from disk.
+    public var isDefault: Bool {
+        !pinned && snoozedUntil == nil && settledAt == nil && !autoSettleExempt
+    }
+}
+
+public enum SessionLifecycleBucket: String, Codable, Equatable, Hashable, Sendable {
+    case needsAttention = "needs-attention" // Tier 4 (highest): NEVER hidden by snooze/settle
+    case pinned         = "pinned"          // Tier 3: explicitly pinned by user
+    case active         = "active"          // Tier 2: visible live session
+    case snoozed        = "snoozed"         // Tier 1: collapsed until snoozedUntil <= now
+    case settled        = "settled"         // Tier 0: collapsed (manual or auto-settled; never deleted)
+
+    var sortRank: Int {
+        switch self {
+        case .needsAttention: return 4
+        case .pinned: return 3
+        case .active: return 2
+        case .snoozed: return 1
+        case .settled: return 0
+        }
+    }
+}
+
+public enum SessionLifecyclePolicy: Sendable {
+    /// Returns true iff `snapshot` may be auto-settled at `now`.
+    /// Never settles pending approvals, loops, collisions, active work, active subagents,
+    /// pinned sessions, snoozed sessions, or `autoSettleExempt == true`.
+    public static func isEligibleForAutoSettle(
+        snapshot: SessionSnapshot,
+        lifecycle: SessionLifecycleState,
+        inactivityThreshold: TimeInterval = SessionLifecycleState.defaultAutoSettleAfterSeconds,
+        now: Date
+    ) -> Bool {
+        guard inactivityThreshold.isFinite,
+              inactivityThreshold > 0,
+              !lifecycle.pinned,
+              !lifecycle.autoSettleExempt,
+              !snapshot.needsAttention,
+              snapshot.activeSubagentCount == 0,
+              snapshot.state == .idle || snapshot.state == .readyForReview || snapshot.state == .stale,
+              !lifecycle.isSnoozed(now: now)
+        else { return false }
+        return now.timeIntervalSince(snapshot.lastUpdatedAt) >= inactivityThreshold
+    }
+
+    /// Deterministic bucket precedence:
+    /// `needsAttention` > `pinned` > `snoozed` > `settled` (manual or auto) > `active`.
+    public static func classify(
+        snapshot: SessionSnapshot,
+        lifecycle: SessionLifecycleState,
+        inactivityThreshold: TimeInterval = SessionLifecycleState.defaultAutoSettleAfterSeconds,
+        now: Date
+    ) -> SessionLifecycleBucket {
+        if snapshot.needsAttention {
+            return .needsAttention
+        }
+        if lifecycle.pinned {
+            return .pinned
+        }
+        if lifecycle.isSnoozed(now: now) {
+            return .snoozed
+        }
+        if lifecycle.isSettled || isEligibleForAutoSettle(
+            snapshot: snapshot,
+            lifecycle: lifecycle,
+            inactivityThreshold: inactivityThreshold,
+            now: now
+        ) {
+            return .settled
+        }
+        return .active
+    }
+
+    /// Pure wake evaluation: clears `settledAt` / `snoozedUntil` when `lastSubstantiveActivityAt`
+    /// is strictly newer than the lifecycle mark. Returns `(updatedState, didWake)`.
+    public static func wakingIfNeeded(
+        lifecycle: SessionLifecycleState,
+        lastSubstantiveActivityAt: Date?
+    ) -> (state: SessionLifecycleState, didWake: Bool) {
+        guard let activityAt = lastSubstantiveActivityAt else {
+            return (lifecycle, false)
+        }
+        var updated = lifecycle
+        var didWake = false
+        if let settledAt = updated.settledAt, activityAt > settledAt {
+            updated.settledAt = nil
+            updated.snoozedUntil = nil
+            didWake = true
+        }
+        if updated.snoozedUntil != nil, let updatedAt = updated.updatedAt, activityAt > updatedAt {
+            updated.snoozedUntil = nil
+            didWake = true
+        }
+        return (updated, didWake)
+    }
+}
+
 public struct SessionSnapshot: Codable, Equatable, Hashable, Sendable {
     public let id: String
     public let characterSlot: Int
@@ -310,6 +552,8 @@ public struct SessionSnapshot: Codable, Equatable, Hashable, Sendable {
     public let customLabel: String?
     public let stateEnteredAt: Date
     public let lastUpdatedAt: Date
+    public let lifecycle: SessionLifecycleState
+    public let lifecycleBucket: SessionLifecycleBucket
 
     public init(
         id: String,
@@ -342,7 +586,9 @@ public struct SessionSnapshot: Codable, Equatable, Hashable, Sendable {
         collisionWarning: CollisionWarning? = nil,
         customLabel: String? = nil,
         stateEnteredAt: Date? = nil,
-        lastUpdatedAt: Date
+        lastUpdatedAt: Date,
+        lifecycle: SessionLifecycleState = .default,
+        lifecycleBucket: SessionLifecycleBucket = .active
     ) {
         self.id = id
         self.characterSlot = characterSlot
@@ -375,6 +621,60 @@ public struct SessionSnapshot: Codable, Equatable, Hashable, Sendable {
         self.customLabel = customLabel
         self.stateEnteredAt = stateEnteredAt ?? lastUpdatedAt
         self.lastUpdatedAt = lastUpdatedAt
+        self.lifecycle = lifecycle
+        self.lifecycleBucket = lifecycleBucket
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, characterSlot, characterId, provider, sessionId, launchId, projectName
+        case workingDirectory, gitBranch, gitCheckoutRoot, terminal, terminalApp, process
+        case connectionState, state, animationState, activityLabel, digestSummary
+        case pendingRequests, activeSubagentCount, milestones, revision, lastSeenRevision
+        case focusAvailable, consecutiveFailureCount, loopAlert, hasUnverifiedEdits
+        case collisionWarning, customLabel, stateEnteredAt, lastUpdatedAt
+        case lifecycle, lifecycleBucket
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        characterSlot = try c.decode(Int.self, forKey: .characterSlot)
+        characterId = try c.decode(String.self, forKey: .characterId)
+        provider = try c.decode(SessionCandidate.Agent.self, forKey: .provider)
+        sessionId = try c.decode(String.self, forKey: .sessionId)
+        launchId = try c.decode(String.self, forKey: .launchId)
+        projectName = try c.decode(String.self, forKey: .projectName)
+        workingDirectory = try c.decodeIfPresent(String.self, forKey: .workingDirectory)
+        gitBranch = try c.decodeIfPresent(String.self, forKey: .gitBranch)
+        gitCheckoutRoot = try c.decodeIfPresent(String.self, forKey: .gitCheckoutRoot)
+        terminal = try c.decodeIfPresent(String.self, forKey: .terminal)
+        terminalApp = try c.decodeIfPresent(SessionCandidate.TerminalApp.self, forKey: .terminalApp)
+        process = try c.decodeIfPresent(SessionCandidate.ProcessIdentity.self, forKey: .process)
+        connectionState = try c.decode(ConnectionState.self, forKey: .connectionState)
+        state = try c.decode(SessionState.self, forKey: .state)
+        animationState = try c.decode(CharacterAnimationState.self, forKey: .animationState)
+        activityLabel = try c.decode(String.self, forKey: .activityLabel)
+        digestSummary = try c.decode(String.self, forKey: .digestSummary)
+        pendingRequests = try c.decode([PendingRequest].self, forKey: .pendingRequests)
+        activeSubagentCount = try c.decode(Int.self, forKey: .activeSubagentCount)
+        milestones = try c.decode([SessionMilestone].self, forKey: .milestones)
+        revision = try c.decode(UInt64.self, forKey: .revision)
+        lastSeenRevision = try c.decode(UInt64.self, forKey: .lastSeenRevision)
+        focusAvailable = try c.decode(Bool.self, forKey: .focusAvailable)
+        consecutiveFailureCount = try c.decodeIfPresent(Int.self, forKey: .consecutiveFailureCount) ?? 0
+        loopAlert = try c.decodeIfPresent(LoopAlert.self, forKey: .loopAlert)
+        hasUnverifiedEdits = try c.decodeIfPresent(Bool.self, forKey: .hasUnverifiedEdits) ?? false
+        collisionWarning = try c.decodeIfPresent(CollisionWarning.self, forKey: .collisionWarning)
+        customLabel = try c.decodeIfPresent(String.self, forKey: .customLabel)
+        let decodedLastUpdated = try c.decode(Date.self, forKey: .lastUpdatedAt)
+        lastUpdatedAt = decodedLastUpdated
+        stateEnteredAt = try c.decodeIfPresent(Date.self, forKey: .stateEnteredAt) ?? decodedLastUpdated
+        lifecycle = try c.decodeIfPresent(SessionLifecycleState.self, forKey: .lifecycle) ?? .default
+        lifecycleBucket = try c.decodeIfPresent(SessionLifecycleBucket.self, forKey: .lifecycleBucket) ?? .active
+    }
+
+    public var isCollapsed: Bool {
+        lifecycleBucket == .snoozed || lifecycleBucket == .settled
     }
 
     public var hasUnreadUpdates: Bool {
@@ -431,6 +731,11 @@ public struct ShelfSnapshot: Codable, Equatable, Sendable {
     public let unreadCount: Int
     public let loopAlertCount: Int
     public let collisionCount: Int
+    public let pinnedCount: Int
+    public let snoozedCount: Int
+    public let settledCount: Int
+
+    public var collapsedCount: Int { snoozedCount + settledCount }
 
     public init(
         generatedAt: Date,
@@ -439,7 +744,10 @@ public struct ShelfSnapshot: Codable, Equatable, Sendable {
         pendingApprovalCount: Int,
         unreadCount: Int,
         loopAlertCount: Int = 0,
-        collisionCount: Int = 0
+        collisionCount: Int = 0,
+        pinnedCount: Int = 0,
+        snoozedCount: Int = 0,
+        settledCount: Int = 0
     ) {
         self.generatedAt = generatedAt
         self.sessions = sessions
@@ -448,5 +756,27 @@ public struct ShelfSnapshot: Codable, Equatable, Sendable {
         self.unreadCount = unreadCount
         self.loopAlertCount = loopAlertCount
         self.collisionCount = collisionCount
+        self.pinnedCount = pinnedCount
+        self.snoozedCount = snoozedCount
+        self.settledCount = settledCount
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case generatedAt, sessions, listOrder, pendingApprovalCount, unreadCount
+        case loopAlertCount, collisionCount, pinnedCount, snoozedCount, settledCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        generatedAt = try c.decode(Date.self, forKey: .generatedAt)
+        sessions = try c.decode([SessionSnapshot].self, forKey: .sessions)
+        listOrder = try c.decode([SessionSnapshot].self, forKey: .listOrder)
+        pendingApprovalCount = try c.decode(Int.self, forKey: .pendingApprovalCount)
+        unreadCount = try c.decode(Int.self, forKey: .unreadCount)
+        loopAlertCount = try c.decodeIfPresent(Int.self, forKey: .loopAlertCount) ?? 0
+        collisionCount = try c.decodeIfPresent(Int.self, forKey: .collisionCount) ?? 0
+        pinnedCount = try c.decodeIfPresent(Int.self, forKey: .pinnedCount) ?? 0
+        snoozedCount = try c.decodeIfPresent(Int.self, forKey: .snoozedCount) ?? 0
+        settledCount = try c.decodeIfPresent(Int.self, forKey: .settledCount) ?? 0
     }
 }
